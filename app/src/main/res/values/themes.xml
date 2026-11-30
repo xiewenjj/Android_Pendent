@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.OmniCorePendant" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">#0066CC</item>
+        <item name="colorPrimaryVariant">#004C99</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="colorSecondary">#0F766E</item>
+        <item name="android:statusBarColor">#1E232A</item>
+        <item name="android:navigationBarColor">#1E232A</item>
+    </style>
+</resources>

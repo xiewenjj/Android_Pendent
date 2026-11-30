@@ -1,0 +1,68 @@
+name: Build Android APK (OmniCore Robot Pendant)
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Detect Android project root
+        shell: bash
+        run: |
+          if [ -f "app/build.gradle.kts" ]; then
+            echo "WORK_DIR=." >> "$GITHUB_ENV"
+          elif [ -f "android_build/app/build.gradle.kts" ]; then
+            echo "WORK_DIR=android_build" >> "$GITHUB_ENV"
+          else
+            echo "未找到 app/build.gradle.kts，请确认已将安卓工程推送到仓库根目录。"
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Android APK
+        working-directory: ${{ env.WORK_DIR }}
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ArduinoRobotPendant-Android-v1.0.apk
+          ls -lh dist/ArduinoRobotPendant-Android-v1.0.apk
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArduinoRobotPendant-Android-APK
+          path: ${{ env.WORK_DIR }}/dist/ArduinoRobotPendant-Android-v1.0.apk
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on tag push v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.WORK_DIR }}/dist/ArduinoRobotPendant-Android-v1.0.apk
+          generate_release_notes: true
