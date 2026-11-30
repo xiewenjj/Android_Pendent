@@ -9,6 +9,7 @@ import android.net.NetworkRequest
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 
@@ -157,15 +158,52 @@ class LanNetworkBinder(context: Context) {
         return info
     }
 
+    private fun collectSystemLanInterfaces(targetIp: String?): List<String> {
+        val targetBytes = parseIpv4Bytes(targetIp)
+        val out = ArrayList<String>()
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return out
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                if (!nif.isUp || nif.isLoopback) continue
+                val n = nif.name.lowercase()
+                val tag = when {
+                    n.startsWith("eth") || n.startsWith("usb") -> "以太网($n)"
+                    n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") -> "热点($n)"
+                    n.startsWith("rndis") -> "USB共享($n)"
+                    n.startsWith("wlan") -> "Wi-Fi($n)"
+                    else -> continue
+                }
+                for (ia in nif.interfaceAddresses) {
+                    val v4 = ia.address as? Inet4Address ?: continue
+                    if (v4.isLoopbackAddress) continue
+                    val prefix = ia.networkPrefixLength.toInt().coerceIn(0, 32)
+                    val same = if (targetBytes != null) {
+                        val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+                        (bytesToInt(v4.address) and mask) == (bytesToInt(targetBytes) and mask)
+                    } else false
+                    val mark = if (same) "✓同网段" else ""
+                    out.add("$tag: ${v4.hostAddress}/$prefix$mark")
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
     fun describeLocalLanInterfaces(targetIp: String? = null): String {
         val candidates = collectCandidates(targetIp)
-        if (candidates.isEmpty()) {
-            return "未检测到 Wi-Fi 或以太网连接（当前可能仅开启 5G/4G 移动数据）"
+        if (candidates.isNotEmpty()) {
+            return candidates.joinToString("  |  ") { c ->
+                val match = if (!targetIp.isNullOrBlank() && c.sameSubnet) "✓同网段" else ""
+                "${c.transportName}: ${c.ipv4}/${c.prefixLen}$match"
+            }
         }
-        return candidates.joinToString("  |  ") { c ->
-            val match = if (!targetIp.isNullOrBlank() && c.sameSubnet) "✓同网段" else ""
-            "${c.transportName}: ${c.ipv4}/${c.prefixLen}$match"
+        val sysIfaces = collectSystemLanInterfaces(targetIp)
+        if (sysIfaces.isNotEmpty()) {
+            return sysIfaces.joinToString("  |  ")
         }
+        return "未检测到 Wi-Fi / 热点 / 以太网连接（当前可能仅开启 5G/4G 移动数据）"
     }
 
     private fun parseIpv4Bytes(ipStr: String?): ByteArray? {

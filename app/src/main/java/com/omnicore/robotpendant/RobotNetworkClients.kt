@@ -21,6 +21,7 @@ data class ModbusExchangeResult(
     val respPdu: ByteArray = ByteArray(0),
     val errorDetail: String = "",
     val exceptionCode: Int = 0,
+    val rawTxHex: String = "",
     val rawRxHex: String = ""
 )
 
@@ -95,17 +96,28 @@ object ModbusTcpCodec {
         ip: String = "",
         port: Int = 502
     ): ModbusExchangeResult {
-        return try {
-            val out = sock.getOutputStream()
-            val inp = DataInputStream(sock.getInputStream())
-            val mbap = ByteBuffer.allocate(7).order(ByteOrder.BIG_ENDIAN)
-            mbap.putShort((tid and 0xFFFF).toShort())
-            mbap.putShort(0)
-            mbap.putShort((pdu.size + 1).toShort())
-            mbap.put((unit and 0xFF).toByte())
+        // 关键修复：将 7 字节 MBAP 头 + PDU 合并为单个连续 ADU 数组一次性发送，杜绝 TCP 分包导致 PLC 误读 FC00！
+        val aduBuf = ByteBuffer.allocate(7 + pdu.size).order(ByteOrder.BIG_ENDIAN)
+        aduBuf.putShort((tid and 0xFFFF).toShort())
+        aduBuf.putShort(0)
+        aduBuf.putShort((pdu.size + 1).toShort())
+        aduBuf.put((unit and 0xFF).toByte())
+        aduBuf.put(pdu)
+        val adu = aduBuf.array()
+        val txHex = toHex(adu)
 
-            out.write(mbap.array())
-            out.write(pdu)
+        return try {
+            try { sock.tcpNoDelay = true } catch (_: Exception) {}
+            val rawIn = sock.getInputStream()
+            // 发送新请求前排空旧残留字节，防止半包/错位污染
+            val stale = rawIn.available()
+            if (stale > 0) {
+                rawIn.skip(stale.toLong())
+            }
+
+            val out = sock.getOutputStream()
+            val inp = DataInputStream(rawIn)
+            out.write(adu)
             out.flush()
 
             val hdr = ByteArray(7)
@@ -117,6 +129,7 @@ object ModbusTcpCodec {
                 return ModbusExchangeResult(
                     ok = false,
                     errorDetail = "收到非标准 Modbus TCP 报文头 (Proto=$rxProto, Len=$len)",
+                    rawTxHex = txHex,
                     rawRxHex = toHex(hdr)
                 )
             }
@@ -134,6 +147,7 @@ object ModbusTcpCodec {
                         exCode, fc, exceptionCodeName(exCode)
                     ),
                     exceptionCode = exCode,
+                    rawTxHex = txHex,
                     rawRxHex = toHex(rawAll)
                 )
             }
@@ -142,12 +156,13 @@ object ModbusTcpCodec {
                     ok = false,
                     respPdu = respPdu,
                     errorDetail = "事务号不匹配 (发送 TID=${tid and 0xFFFF}, 收到 TID=$rxTid)",
+                    rawTxHex = txHex,
                     rawRxHex = toHex(rawAll)
                 )
             }
-            ModbusExchangeResult(ok = true, respPdu = respPdu, rawRxHex = toHex(rawAll))
+            ModbusExchangeResult(ok = true, respPdu = respPdu, rawTxHex = txHex, rawRxHex = toHex(rawAll))
         } catch (e: Exception) {
-            ModbusExchangeResult(ok = false, errorDetail = explainNetworkException(e, ip, port))
+            ModbusExchangeResult(ok = false, errorDetail = explainNetworkException(e, ip, port), rawTxHex = txHex)
         }
     }
 }
@@ -504,6 +519,8 @@ class PlcModbusClient(
         private set
     @Volatile var lastExceptionCode = 0
         private set
+    @Volatile var lastRawTxHex = ""
+        private set
     @Volatile var lastRawRxHex = ""
         private set
     @Volatile var lastRouteInfo = ""
@@ -599,6 +616,7 @@ class PlcModbusClient(
                     tid = ((tid + 1) and 0xFFFF).let { if (it == 0) 1 else it }
                     val res = ModbusTcpCodec.exchange(s, tid, unit, pdu, cleanIp, port)
                     lastLatencyMs = System.currentTimeMillis() - t0
+                    lastRawTxHex = res.rawTxHex
                     lastRawRxHex = res.rawRxHex
                     lastExceptionCode = res.exceptionCode
                     if (res.ok) {
@@ -646,6 +664,7 @@ class PlcModbusClient(
 
         lastErrorDetail = ""
         lastExceptionCode = 0
+        lastRawTxHex = ""
         lastRawRxHex = ""
 
         return if (mode == Mode.DIRECT_TCP) {
@@ -681,6 +700,9 @@ class PlcModbusClient(
         sb.append("❌ $opTitle 失败 (${lastLatencyMs}ms)\n")
         sb.append("目标: $tcpIp:$tcpPort (ID=$slaveId) | 路由: $lastRouteInfo\n")
         sb.append("原因: ${lastErrorDetail.ifBlank { "未知通信失败" }}")
+        if (lastRawTxHex.isNotBlank()) {
+            sb.append("\n发送报文 HEX: $lastRawTxHex")
+        }
         if (lastRawRxHex.isNotBlank()) {
             sb.append("\n原始响应 HEX: $lastRawRxHex")
         }

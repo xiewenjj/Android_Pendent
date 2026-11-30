@@ -194,7 +194,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.1 已就绪（PLC精准异常诊断 + 局域网绑定防5G干扰）")
+        appendLog("✅ ABB OmniCore Android v2.2 已就绪（已修复Modbus TCP整帧发送 + 热点/以太网识别）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
