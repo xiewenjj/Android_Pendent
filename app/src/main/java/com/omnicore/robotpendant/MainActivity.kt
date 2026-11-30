@@ -32,6 +32,7 @@ import kotlin.math.roundToInt
 class MainActivity : AppCompatActivity() {
 
     private val kin = RobotKinematics()
+    private lateinit var lanBinder: LanNetworkBinder
     private lateinit var board: RobotBoardClient
     private lateinit var plc: PlcModbusClient
     private lateinit var runner: RobotProgramEngine
@@ -78,6 +79,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lblPpBadge: TextView
 
     // Page 2 & 3: PLC & Logs
+    private lateinit var spPlcMode: Spinner
+    private lateinit var edPlcIp: EditText
+    private lateinit var edPlcPort: EditText
+    private lateinit var edPlcId: EditText
+    private lateinit var chkPlcBindLan: CheckBox
+    private lateinit var tvLanInfo: TextView
     private lateinit var tvPlcResult: TextView
     private lateinit var tvLog: TextView
     private lateinit var logScroll: ScrollView
@@ -131,8 +138,9 @@ HOME(v60)"""
         insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         insetsController.hide(WindowInsetsCompat.Type.systemBars())
 
-        board = RobotBoardClient(kin)
-        plc = PlcModbusClient(board)
+        lanBinder = LanNetworkBinder(this)
+        board = RobotBoardClient(kin, lanBinder)
+        plc = PlcModbusClient(board, lanBinder)
         loadSavedSettings()
 
         board.onPotTelemetry = { adcs ->
@@ -186,7 +194,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.0 已就绪（全面屏刘海适配 + 移动端双栏布局）")
+        appendLog("✅ ABB OmniCore Android v2.1 已就绪（PLC精准异常诊断 + 局域网绑定防5G干扰）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -334,6 +342,7 @@ HOME(v60)"""
 
         fun selectNavPage(idx: Int) {
             pageFlipper.displayedChild = idx
+            if (idx == 2) refreshLanInfoLabel()
             for (i in navItems.indices) {
                 val active = (i == idx)
                 navItems[i].background = if (active) pillDrawable("#0066CC", null, 12) else null
@@ -829,147 +838,281 @@ HOME(v60)"""
         pageFlipper.addView(page1)
 
         // =========================================================================
-        // PAGE 2: PLC MODBUS TCP CONSOLE (2-COLUMN MATERIAL CARDS)
+        // PAGE 2: PLC MODBUS TCP CONSOLE (v2.1: 精准报错 + 异常码 + 单字读取 + 局域网绑定)
         // =========================================================================
         val page2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
 
+        val plcLeftScroll = ScrollView(this).apply {
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.96f)
+        }
         val plcLeft = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
-        plcLeft.addView(TextView(this).apply {
-            text = "1. PLC Modbus TCP 通道配置"
-            textSize = 13.5f
+        plcLeftScroll.addView(plcLeft)
+
+        val plcHdrRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        plcHdrRow.addView(TextView(this).apply {
+            text = "1. PLC 通道与局域网防5G绑定"
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        plcLeft.addView(vSpace(8))
+        plcHdrRow.addView(makeActionPill("🔄 刷新网卡", "#F1F5F9", "#334155") {
+            refreshLanInfoLabel()
+        }, LinearLayout.LayoutParams(dp(82), dp(26)))
+        plcLeft.addView(plcHdrRow)
+        plcLeft.addView(vSpace(5))
 
-        val spPlcMode = Spinner(this).apply {
+        tvLanInfo = TextView(this).apply {
+            text = "本机局域网: 检测中..."
+            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#0F766E"))
+            background = pillDrawable("#F0FDFA", "#99F6E4", 6)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+        }
+        plcLeft.addView(tvLanInfo)
+        plcLeft.addView(vSpace(6))
+
+        spPlcMode = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
                 android.R.layout.simple_spinner_dropdown_item,
                 listOf("Android 直连 Modbus TCP (网口/Wi-Fi)", "R3/ESP32 主站代读写 TCP (W5500)")
             )
+            setSelection(if (plc.mode == PlcModbusClient.Mode.DIRECT_TCP) 0 else 1)
         }
         plcLeft.addView(spPlcMode)
-        plcLeft.addView(vSpace(8))
+        plcLeft.addView(vSpace(5))
 
         val plcNetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val edPlcIp = EditText(this).apply {
-            setText(plc.tcpIp); textSize = 13f; setSingleLine(true)
-            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        edPlcIp = EditText(this).apply {
+            setText(plc.tcpIp); textSize = 12.5f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(5), dp(8), dp(5))
         }
-        val edPlcPort = EditText(this).apply {
-            setText(plc.tcpPort.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
-            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        edPlcPort = EditText(this).apply {
+            setText(plc.tcpPort.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 12.5f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(5), dp(8), dp(5))
         }
-        val edPlcId = EditText(this).apply {
-            setText(plc.slaveId.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
-            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        edPlcId = EditText(this).apply {
+            setText(plc.slaveId.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 12.5f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(5), dp(8), dp(5))
         }
-        plcNetRow.addView(labeledBox("PLC IP 地址", edPlcIp, 1.8f))
-        plcNetRow.addView(labeledBox("端口", edPlcPort, 0.9f))
-        plcNetRow.addView(labeledBox("从站 ID", edPlcId, 0.8f))
+        plcNetRow.addView(labeledBox("PLC IP (点击读写自动生效)", edPlcIp, 1.9f))
+        plcNetRow.addView(labeledBox("端口", edPlcPort, 0.85f))
+        plcNetRow.addView(labeledBox("站号ID", edPlcId, 0.75f))
         plcLeft.addView(plcNetRow)
-        plcLeft.addView(vSpace(10))
+        plcLeft.addView(vSpace(4))
 
-        plcLeft.addView(makeActionPill("保存并应用 PLC 配置", "#0066CC", "#FFFFFF") {
-            plc.mode = if (spPlcMode.selectedItemPosition == 0) PlcModbusClient.Mode.DIRECT_TCP else PlcModbusClient.Mode.BOARD_RELAY_TCP
-            plc.tcpIp = edPlcIp.text.toString().trim()
-            plc.tcpPort = edPlcPort.text.toString().toIntOrNull() ?: 502
-            plc.slaveId = edPlcId.text.toString().toIntOrNull() ?: 1
-            plc.close()
-            val msg = "⚙ 已更新 PLC 配置: ${plc.tcpIp}:${plc.tcpPort} (ID=${plc.slaveId})"
-            tvPlcResult.text = msg
-            appendLog(msg)
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
-        page2.addView(plcLeft)
-        page2.addView(hSpace(8))
+        chkPlcBindLan = CheckBox(this).apply {
+            text = "强制绑定局域网 Wi-Fi/以太网 (防 5G/4G 干扰)"
+            textSize = 11.5f
+            isChecked = plc.forceBindLan
+            setTextColor(Color.parseColor("#1E293B"))
+            setOnCheckedChangeListener { _, checked ->
+                plc.forceBindLan = checked
+                board.forceBindLan = checked
+                refreshLanInfoLabel()
+            }
+        }
+        plcLeft.addView(chkPlcBindLan)
+        plcLeft.addView(vSpace(5))
 
+        val plcCfgBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        plcCfgBtnRow.addView(makeActionPill("🔍 测试 TCP 连通", "#0F766E", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
+            setPlcResultBox("⏳ 正在通过局域网测试连接 ${plc.tcpIp}:${plc.tcpPort} ...", isError = false)
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (ok, detail) = plc.testTcpConnection()
+                withContext(Dispatchers.Main) {
+                    setPlcResultBox(detail, isError = !ok)
+                    appendLog(detail.replace("\n", " | "))
+                }
+            }
+        }, LinearLayout.LayoutParams(0, dp(36), 1.15f))
+        plcCfgBtnRow.addView(hSpace(6))
+        plcCfgBtnRow.addView(makeActionPill("💾 保存配置", "#0066CC", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
+            val msg = "⚙ 已保存 PLC 配置: ${plc.tcpIp}:${plc.tcpPort} (ID=${plc.slaveId})\n本机网卡: ${lanBinder.describeLocalLanInterfaces(plc.tcpIp)}"
+            setPlcResultBox(msg, isError = false)
+            appendLog("⚙ 已保存 PLC 配置: ${plc.tcpIp}:${plc.tcpPort} (ID=${plc.slaveId})")
+        }, LinearLayout.LayoutParams(0, dp(36), 0.85f))
+        plcLeft.addView(plcCfgBtnRow)
+
+        page2.addView(plcLeftScroll)
+        page2.addView(hSpace(6))
+
+        // Right Card: Single/Multi Register & Coil R/W + Detailed Diagnostic Console
         val plcRight = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.04f)
         }
         plcRight.addView(TextView(this).apply {
-            text = "2. 在线寄存器与线圈读写测试"
-            textSize = 13.5f
+            text = "2. 寄存器/线圈读写与精准诊断（自动应用左侧 IP）"
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#0F172A"))
         })
-        plcRight.addView(vSpace(8))
+        plcRight.addView(vSpace(5))
 
         val rwInputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val edRegAddr = EditText(this).apply {
-            setText("0"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
-            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+            setText("0"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 12.5f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(5), dp(8), dp(5))
         }
         val edRegVal = EditText(this).apply {
-            setText("1"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
-            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+            setText("1"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 12.5f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(5), dp(8), dp(5))
         }
         rwInputRow.addView(labeledBox("起始地址 (HR / Coil)", edRegAddr, 1f))
         rwInputRow.addView(labeledBox("写入值 (数值 / 1或0)", edRegVal, 1f))
         plcRight.addView(rwInputRow)
-        plcRight.addView(vSpace(8))
+        plcRight.addView(vSpace(6))
 
-        val rwBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        rwBtnRow.addView(makeActionPill("读 HR0..3", "#DBEAFE", "#1E40AF") {
+        // Row 1: Read Buttons (Single HR, 4 HRs, Single Coil)
+        val rwReadRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rwReadRow.addView(makeActionPill("读单字 (FC03×1)", "#2563EB", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
             val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            setPlcResultBox("⏳ 正在读取单个保持寄存器 HR$addr (${plc.tcpIp}:${plc.tcpPort}, ID=${plc.slaveId})...", isError = false)
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (vals, isSim) = plc.readHolding(addr, 1)
+                withContext(Dispatchers.Main) {
+                    if (vals.isEmpty()) {
+                        val msg = plc.formatLastFailure("读单字 HR$addr (FC03×1)")
+                        setPlcResultBox(msg, isError = true)
+                        appendLog(msg.replace("\n", " | "))
+                    } else {
+                        val v = vals[0]
+                        val msg = "✅ 读取单字 HR$addr 成功 (${plc.lastLatencyMs}ms) ${if (isSim) "[仿真]" else ""}\n" +
+                            "数值: $v (0x%04X) | 目标: ${plc.tcpIp}:${plc.tcpPort} ID=${plc.slaveId}\n".format(v) +
+                            "路由: ${plc.lastRouteInfo}"
+                        setPlcResultBox(msg, isError = false)
+                        appendLog("✅ 读单字 HR$addr = $v (${plc.lastLatencyMs}ms)")
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(0, dp(34), 1.1f))
+        rwReadRow.addView(hSpace(5))
+        rwReadRow.addView(makeActionPill("读4字 (FC03×4)", "#DBEAFE", "#1E40AF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
+            val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            setPlcResultBox("⏳ 正在读取 HR$addr..${addr + 3} (${plc.tcpIp}:${plc.tcpPort}, ID=${plc.slaveId})...", isError = false)
             lifecycleScope.launch(Dispatchers.IO) {
                 val (vals, isSim) = plc.readHolding(addr, 4)
                 withContext(Dispatchers.Main) {
-                    val msg = if (vals.isEmpty()) "❌ 读取 HR$addr..${addr + 3} 失败" else "✅ HR$addr..${addr + 3} = $vals ${if (isSim) "(仿真)" else ""}"
-                    tvPlcResult.text = msg
-                    appendLog(msg)
+                    if (vals.isEmpty()) {
+                        val msg = plc.formatLastFailure("读4字 HR$addr..${addr + 3} (FC03×4)")
+                        setPlcResultBox(msg, isError = true)
+                        appendLog(msg.replace("\n", " | "))
+                    } else {
+                        val msg = "✅ 读取 HR$addr..${addr + 3} 成功 (${plc.lastLatencyMs}ms) ${if (isSim) "[仿真]" else ""}\n" +
+                            "数值: $vals | 目标: ${plc.tcpIp}:${plc.tcpPort} ID=${plc.slaveId}\n" +
+                            "路由: ${plc.lastRouteInfo}"
+                        setPlcResultBox(msg, isError = false)
+                        appendLog("✅ 读4字 HR$addr..${addr + 3} = $vals")
+                    }
                 }
             }
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        rwBtnRow.addView(hSpace(6))
-        rwBtnRow.addView(makeActionPill("写寄存器", "#059669", "#FFFFFF") {
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        rwReadRow.addView(hSpace(5))
+        rwReadRow.addView(makeActionPill("读线圈 (FC01)", "#E0F2FE", "#0369A1") {
+            syncPlcConfigFromUi(saveToPrefs = true)
+            val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            setPlcResultBox("⏳ 正在读取线圈 Coil$addr (${plc.tcpIp}:${plc.tcpPort}, ID=${plc.slaveId})...", isError = false)
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (v, isSim) = plc.readCoil(addr)
+                withContext(Dispatchers.Main) {
+                    if (v < 0) {
+                        val msg = plc.formatLastFailure("读线圈 Coil$addr (FC01)")
+                        setPlcResultBox(msg, isError = true)
+                        appendLog(msg.replace("\n", " | "))
+                    } else {
+                        val stateStr = if (v != 0) "ON (1)" else "OFF (0)"
+                        val msg = "✅ 读取 Coil$addr 成功 (${plc.lastLatencyMs}ms) ${if (isSim) "[仿真]" else ""}\n" +
+                            "状态: $stateStr | 目标: ${plc.tcpIp}:${plc.tcpPort} ID=${plc.slaveId}\n" +
+                            "路由: ${plc.lastRouteInfo}"
+                        setPlcResultBox(msg, isError = false)
+                        appendLog("✅ 读线圈 Coil$addr = $stateStr")
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(0, dp(34), 0.9f))
+        plcRight.addView(rwReadRow)
+        plcRight.addView(vSpace(5))
+
+        // Row 2: Write Buttons (Single HR FC06, Single Coil FC05)
+        val rwWriteRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rwWriteRow.addView(makeActionPill("写单字寄存器 (FC06)", "#059669", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
             val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
             val v = edRegVal.text.toString().toIntOrNull() ?: 0
+            setPlcResultBox("⏳ 正在写入 HR$addr = $v (${plc.tcpIp}:${plc.tcpPort}, ID=${plc.slaveId})...", isError = false)
             lifecycleScope.launch(Dispatchers.IO) {
                 val (ok, isSim) = plc.writeHolding(addr, v)
                 withContext(Dispatchers.Main) {
-                    val msg = if (ok) "✅ 写入 HR$addr = $v 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 HR$addr 失败"
-                    tvPlcResult.text = msg
-                    appendLog(msg)
+                    if (!ok) {
+                        val msg = plc.formatLastFailure("写单字 HR$addr = $v (FC06)")
+                        setPlcResultBox(msg, isError = true)
+                        appendLog(msg.replace("\n", " | "))
+                    } else {
+                        val msg = "✅ 写入 HR$addr = $v 成功 (${plc.lastLatencyMs}ms) ${if (isSim) "[仿真]" else ""}\n" +
+                            "目标: ${plc.tcpIp}:${plc.tcpPort} ID=${plc.slaveId} | 路由: ${plc.lastRouteInfo}"
+                        setPlcResultBox(msg, isError = false)
+                        appendLog("✅ 写寄存器 HR$addr = $v")
+                    }
                 }
             }
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        rwBtnRow.addView(hSpace(6))
-        rwBtnRow.addView(makeActionPill("写线圈", "#0F766E", "#FFFFFF") {
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        rwWriteRow.addView(hSpace(6))
+        rwWriteRow.addView(makeActionPill("写线圈 (FC05)", "#0F766E", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
             val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
             val st = (edRegVal.text.toString().toIntOrNull() ?: 1) != 0
+            setPlcResultBox("⏳ 正在写入 Coil$addr = $st (${plc.tcpIp}:${plc.tcpPort}, ID=${plc.slaveId})...", isError = false)
             lifecycleScope.launch(Dispatchers.IO) {
                 val (ok, isSim) = plc.writeCoil(addr, st)
                 withContext(Dispatchers.Main) {
-                    val msg = if (ok) "✅ 写入 Coil$addr = $st 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 Coil$addr 失败"
-                    tvPlcResult.text = msg
-                    appendLog(msg)
+                    if (!ok) {
+                        val msg = plc.formatLastFailure("写线圈 Coil$addr = $st (FC05)")
+                        setPlcResultBox(msg, isError = true)
+                        appendLog(msg.replace("\n", " | "))
+                    } else {
+                        val msg = "✅ 写入 Coil$addr = ${if (st) "ON" else "OFF"} 成功 (${plc.lastLatencyMs}ms) ${if (isSim) "[仿真]" else ""}\n" +
+                            "目标: ${plc.tcpIp}:${plc.tcpPort} ID=${plc.slaveId} | 路由: ${plc.lastRouteInfo}"
+                        setPlcResultBox(msg, isError = false)
+                        appendLog("✅ 写线圈 Coil$addr = $st")
+                    }
                 }
             }
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
-        plcRight.addView(rwBtnRow)
-        plcRight.addView(vSpace(10))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        plcRight.addView(rwWriteRow)
+        plcRight.addView(vSpace(6))
 
-        tvPlcResult = TextView(this).apply {
-            text = "PLC 通信状态：就绪（未连接 PLC 时自动运行仿真反馈）"
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextColor(Color.parseColor("#1E293B"))
-            background = pillDrawable("#F8FAFC", "#E2E8F0", 8)
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+        val plcResScroll = ScrollView(this).apply {
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 8)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        plcRight.addView(tvPlcResult, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        tvPlcResult = TextView(this).apply {
+            text = "PLC 通信诊断控制台就绪：\n点击任意读/写/测试按钮将自动应用左侧 IP 与站号，并强制走局域网 Wi-Fi/以太网。"
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#1E293B"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        plcResScroll.addView(tvPlcResult)
+        plcRight.addView(plcResScroll)
         page2.addView(plcRight)
         pageFlipper.addView(page2)
 
@@ -1431,12 +1574,49 @@ HOME(v60)"""
 
     private fun getPrefs() = getSharedPreferences("omnicore_pendant_prefs", Context.MODE_PRIVATE)
 
+    private fun refreshLanInfoLabel() {
+        if (!::tvLanInfo.isInitialized) return
+        val ipHint = if (::edPlcIp.isInitialized) edPlcIp.text.toString().trim() else plc.tcpIp
+        tvLanInfo.text = "本机网卡: ${lanBinder.describeLocalLanInterfaces(ipHint)}"
+    }
+
+    private fun setPlcResultBox(msg: String, isError: Boolean) {
+        tvPlcResult.text = msg
+        tvPlcResult.setTextColor(Color.parseColor(if (isError) "#991B1B" else "#065F46"))
+    }
+
+    private fun syncPlcConfigFromUi(saveToPrefs: Boolean = true) {
+        if (!::edPlcIp.isInitialized) return
+        val mode = if (spPlcMode.selectedItemPosition == 0) PlcModbusClient.Mode.DIRECT_TCP else PlcModbusClient.Mode.BOARD_RELAY_TCP
+        val ip = edPlcIp.text.toString().trim()
+        val port = edPlcPort.text.toString().toIntOrNull() ?: 502
+        val sid = edPlcId.text.toString().toIntOrNull() ?: 1
+        val bindLan = chkPlcBindLan.isChecked
+        plc.applyConfig(mode, ip, port, sid, bindLan)
+        board.forceBindLan = bindLan
+        refreshLanInfoLabel()
+        if (saveToPrefs) {
+            getPrefs().edit()
+                .putInt("plc_mode", spPlcMode.selectedItemPosition)
+                .putString("plc_ip", ip)
+                .putInt("plc_port", port)
+                .putInt("plc_id", sid)
+                .putBoolean("force_bind_lan", bindLan)
+                .apply()
+        }
+    }
+
     private fun saveSettings() {
         getPrefs().edit()
             .putInt("conn_mode", connModeIdx)
             .putString("board_ip", boardIp)
             .putInt("board_port", boardPort)
             .putInt("board_id", boardSlaveId)
+            .putInt("plc_mode", if (plc.mode == PlcModbusClient.Mode.DIRECT_TCP) 0 else 1)
+            .putString("plc_ip", plc.tcpIp)
+            .putInt("plc_port", plc.tcpPort)
+            .putInt("plc_id", plc.slaveId)
+            .putBoolean("force_bind_lan", plc.forceBindLan)
             .putString("tcp_name", kin.tcpName)
             .putFloat("tcp_x", kin.tcpXyz[0].toFloat())
             .putFloat("tcp_y", kin.tcpXyz[1].toFloat())
@@ -1458,6 +1638,13 @@ HOME(v60)"""
         boardIp = p.getString("board_ip", "192.168.1.177") ?: "192.168.1.177"
         boardPort = p.getInt("board_port", 8888)
         boardSlaveId = p.getInt("board_id", 1)
+        val savedPlcMode = if (p.getInt("plc_mode", 0) == 0) PlcModbusClient.Mode.DIRECT_TCP else PlcModbusClient.Mode.BOARD_RELAY_TCP
+        val savedPlcIp = p.getString("plc_ip", "192.168.1.10") ?: "192.168.1.10"
+        val savedPlcPort = p.getInt("plc_port", 502)
+        val savedPlcId = p.getInt("plc_id", 1)
+        val savedBindLan = p.getBoolean("force_bind_lan", true)
+        plc.applyConfig(savedPlcMode, savedPlcIp, savedPlcPort, savedPlcId, savedBindLan)
+        board.forceBindLan = savedBindLan
         if (!p.contains("tcp_z")) return
         kin.jointLimits[3][0] = p.getFloat("j4_lo", -125f).toDouble()
         kin.jointLimits[3][1] = p.getFloat("j4_hi", 5f).toDouble()
@@ -1472,6 +1659,7 @@ HOME(v60)"""
     override fun onPause() {
         super.onPause()
         glView.onPause()
+        syncPlcConfigFromUi(saveToPrefs = true)
         getPrefs().edit().putString("saved_program", edProgram.text.toString()).apply()
     }
 
@@ -1485,6 +1673,7 @@ HOME(v60)"""
         runner.stop()
         plc.close()
         board.disconnect()
+        lanBinder.unregister()
         super.onDestroy()
     }
 }

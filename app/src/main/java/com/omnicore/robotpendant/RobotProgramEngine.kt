@@ -131,7 +131,7 @@ class RobotProgramEngine(
                 val cnt = evalNum(args.getOrElse(1) { "1" }, vars).roundToInt()
                 val (vals, isSim) = plc.readHolding(reg, cnt)
                 val tag = if (isSim) "[PLC仿真]" else "[PLC]"
-                onLog("• $tag MODBUS_READ_HR(HR$reg, cnt=$cnt) -> $vals")
+                onLog(if (vals.isEmpty()) "• $tag MODBUS_READ_HR(HR$reg, cnt=$cnt) 失败: ${plc.lastErrorDetail}" else "• $tag MODBUS_READ_HR(HR$reg, cnt=$cnt) -> $vals")
                 vars[vName] = vals.firstOrNull()?.toDouble() ?: 0.0
                 return
             } else if (rhs.startsWith("MODBUS_READ_COIL")) {
@@ -139,8 +139,8 @@ class RobotProgramEngine(
                 val reg = evalNum(args.getOrElse(0) { "0" }, vars).roundToInt()
                 val (v, isSim) = plc.readCoil(reg)
                 val tag = if (isSim) "[PLC仿真]" else "[PLC]"
-                onLog("• $tag MODBUS_READ_COIL(Coil$reg) -> $v")
-                vars[vName] = v.toDouble()
+                onLog(if (v < 0) "• $tag MODBUS_READ_COIL(Coil$reg) 失败: ${plc.lastErrorDetail}" else "• $tag MODBUS_READ_COIL(Coil$reg) -> $v")
+                vars[vName] = if (v < 0) 0.0 else v.toDouble()
                 return
             } else if (rhs.startsWith("R3_READ_HR")) {
                 val args = parseArgs(rhs)
@@ -291,7 +291,7 @@ class RobotProgramEngine(
                 val v = evalNum(args.getOrElse(1) { "0" }, vars).roundToInt()
                 val (ok, isSim) = plc.writeHolding(reg, v)
                 val tag = if (isSim) "[PLC仿真]" else "[PLC]"
-                onLog("• $tag MODBUS_WRITE_HR(HR$reg = $v) -> ${if (ok) "成功" else "失败"}")
+                onLog(if (ok) "• $tag MODBUS_WRITE_HR(HR$reg = $v) -> 成功" else "• $tag MODBUS_WRITE_HR(HR$reg = $v) -> 失败: ${plc.lastErrorDetail}")
             }
 
             "MODBUS_WRITE_COIL" -> {
@@ -299,7 +299,7 @@ class RobotProgramEngine(
                 val st = parseBool(args.getOrElse(1) { "0" }, vars)
                 val (ok, isSim) = plc.writeCoil(reg, st)
                 val tag = if (isSim) "[PLC仿真]" else "[PLC]"
-                onLog("• $tag MODBUS_WRITE_COIL(Coil$reg = $st) -> ${if (ok) "成功" else "失败"}")
+                onLog(if (ok) "• $tag MODBUS_WRITE_COIL(Coil$reg = $st) -> 成功" else "• $tag MODBUS_WRITE_COIL(Coil$reg = $st) -> 失败: ${plc.lastErrorDetail}")
             }
 
             "R3_WRITE_HR" -> {
