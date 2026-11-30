@@ -1,18 +1,26 @@
 package com.omnicore.robotpendant
 
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -38,21 +46,41 @@ class MainActivity : AppCompatActivity() {
     private var stepSize = 3.0
     private var currentPpLine = 1
 
-    private lateinit var glView: RobotGLSurfaceView
+    private var connModeIdx = 0 // 0 = UDP 8888, 1 = Modbus TCP 502
+    private var boardIp = "192.168.1.177"
+    private var boardPort = 8888
+    private var boardSlaveId = 1
+    private val potInverted = BooleanArray(5) { false }
+
+    // Top bar & Navigation Rail views
     private lateinit var lblStatusPill: TextView
-    private lateinit var btnConnect: Button
-    private lateinit var btnPotMode: Button
-    private lateinit var lblPose: TextView
-    private lateinit var lblJoints: TextView
-    private lateinit var lblPotAdc: TextView
+    private lateinit var btnConnChip: TextView
+    private lateinit var btnPotChip: TextView
+    private val navItems = ArrayList<LinearLayout>()
+    private val navIcons = ArrayList<TextView>()
+    private val navLabels = ArrayList<TextView>()
+    private lateinit var pageFlipper: ViewFlipper
+
+    // Page 0: 3D Twin & Thumb Teach Deck
+    private lateinit var glView: RobotGLSurfaceView
+    private lateinit var lblHudPose: TextView
+    private lateinit var lblHudJoints: TextView
+    private val framePills = ArrayList<TextView>()
+    private val stepPills = ArrayList<TextView>()
+    private val jogBtnPairs = ArrayList<Pair<TextView, TextView>>()
     private lateinit var sliderGrip: SeekBar
-    private lateinit var jogBtnPairs: MutableList<Pair<Button, Button>>
-    private lateinit var potInvChecks: MutableList<CheckBox>
+    private lateinit var lblGripVal: TextView
+    private lateinit var lblSpeedVal: TextView
+
+    // Page 1: Split Code Editor + Vertical Action Rail
     private lateinit var edProgram: EditText
-    private lateinit var lblPpInfo: TextView
+    private lateinit var tvLineGutter: TextView
+    private lateinit var lblPpBadge: TextView
+
+    // Page 2 & 3: PLC & Logs
+    private lateinit var tvPlcResult: TextView
     private lateinit var tvLog: TextView
     private lateinit var logScroll: ScrollView
-    private lateinit var tvPlcResult: TextView
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var activeJogAxis = -1
@@ -96,6 +124,13 @@ HOME(v60)"""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // 1. Edge-to-Edge Fullscreen + Notch / Punch-hole Cutout Adaptation
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+        insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        insetsController.hide(WindowInsetsCompat.Type.systemBars())
+
         board = RobotBoardClient(kin)
         plc = PlcModbusClient(board)
         loadSavedSettings()
@@ -116,270 +151,357 @@ HOME(v60)"""
                     qCurr = q.copyOf()
                     gripperPct = g
                     sliderGrip.progress = g
+                    lblGripVal.text = "夹爪 $g%"
                     updateAllDisplays()
                 }
             },
             onLineChanged = { lineNo ->
                 mainHandler.post {
                     currentPpLine = lineNo
-                    lblPpInfo.text = "PP 指针: 第 $lineNo 行"
+                    lblPpBadge.text = "PP 指针: 第 $lineNo 行"
+                    refreshCodeGutter()
                 }
             },
             onLog = { msg -> mainHandler.post { appendLog(msg) } },
             onFinished = { msg ->
                 mainHandler.post {
                     appendLog(msg)
-                    updateStatusPill(
-                        if (board.connected) "● 控制板在线" else "● 离线仿真 (Motors SIM)",
-                        if (board.connected) "#064E3B" else "#1E3A5F",
-                        if (board.connected) "#6EE7B7" else "#93C5FD"
-                    )
+                    refreshConnectionStatusUi()
                 }
             }
         )
 
-        setContentView(buildRootUi())
+        val rootView = buildMobileResponsiveUi()
+        setContentView(rootView)
+
+        // Apply DisplayCutout & SystemBar safe padding dynamically so notch/punch-hole never clips UI
+        ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, windowInsets ->
+            val safe = windowInsets.getInsets(
+                WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars()
+            )
+            v.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+
+        refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore FlexPendant Android v1.0 已就绪（支持 Wi-Fi UDP & Modbus TCP）")
+        appendLog("✅ ABB OmniCore Android v2.0 已就绪（全面屏刘海适配 + 移动端双栏布局）")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            WindowCompat.getInsetsController(window, window.decorView)
+                .hide(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun pillDrawable(fillHex: String, strokeHex: String? = null, radiusDp: Int = 8): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            if (strokeHex != null) {
+                setStroke(dp(1), Color.parseColor(strokeHex))
+            }
+            cornerRadius = dp(radiusDp).toFloat()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun buildRootUi(): View {
+    private fun buildMobileResponsiveUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#ECEFF3"))
+            setBackgroundColor(Color.parseColor("#0F172A")) // Dark frame around cutouts
         }
 
-        // ==================== 1. TOP INDUSTRIAL STATUS BAR ====================
+        // =========================================================================
+        // 1. SINGLE SLIM TOP APP BAR (42dp height — fits all phone widths cleanly)
+        // =========================================================================
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#1E232A"))
-            setPadding(16, 8, 16, 8)
+            setBackgroundColor(Color.parseColor("#161B22"))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42))
         }
 
-        val lblBrand = TextView(this).apply {
-            text = "ABB OmniCore  |  MANUAL  "
+        val lblLogo = TextView(this).apply {
+            text = "OmniCore"
             setTextColor(Color.WHITE)
             textSize = 13f
             setTypeface(null, Typeface.BOLD)
+            background = pillDrawable("#0066CC", null, 6)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
         }
-        topBar.addView(lblBrand)
+        topBar.addView(lblLogo)
+        topBar.addView(hSpace(6))
 
         lblStatusPill = TextView(this).apply {
-            text = "● 离线仿真 (Motors SIM)"
             textSize = 11f
             setTypeface(null, Typeface.BOLD)
-            setPadding(14, 6, 14, 6)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
         }
-        updateStatusPill("● 离线仿真 (Motors SIM)", "#1E3A5F", "#93C5FD")
         topBar.addView(lblStatusPill)
+        topBar.addView(hSpace(6))
 
-        val spMode = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("Wi-Fi/网口 UDP (8888)", "Modbus TCP (502)")
-            )
-            setBackgroundColor(Color.parseColor("#2E343D"))
+        // Clickable Connection Chip: opens clean Material Dialog for IP/Port/Protocol/Connect
+        btnConnChip = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#E2E8F0"))
+            background = pillDrawable("#21262D", "#30363D", 8)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { showConnectionDialog() }
         }
-        val edIp = EditText(this).apply {
-            setText(getPrefs().getString("board_ip", "192.168.1.177"))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.LTGRAY)
-            textSize = 12f
-            setSingleLine(true)
-            setPadding(10, 4, 10, 4)
-            setBackgroundColor(Color.parseColor("#2E343D"))
-        }
-        val edPort = EditText(this).apply {
-            setText(getPrefs().getInt("board_port", 8888).toString())
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setSingleLine(true)
-            setPadding(10, 4, 10, 4)
-            setBackgroundColor(Color.parseColor("#2E343D"))
-        }
-        spMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                if (pos == 0 && edPort.text.toString() == "502") edPort.setText("8888")
-                if (pos == 1 && edPort.text.toString() == "8888") edPort.setText("502")
-            }
-            override fun onNothingSelected(p: AdapterView<*>?) {}
-        }
+        topBar.addView(btnConnChip)
 
-        btnConnect = Button(this).apply {
-            text = "连接板卡"
+        // Spacer pushes safety controls firmly to the right edge
+        topBar.addView(View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, dp(1), 1f)
+        })
+
+        // Potentiometer Handwheel Toggle Pill
+        btnPotChip = TextView(this).apply {
+            text = "🎛 手轮:关"
             textSize = 11f
-            setOnClickListener { toggleBoardConnection(spMode.selectedItemPosition, edIp.text.toString(), edPort.text.toString().toIntOrNull() ?: 8888) }
-        }
-        btnPotMode = Button(this).apply {
-            text = "🎛 电位器: 关"
-            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = pillDrawable("#21262D", "#30363D", 8)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             setOnClickListener { togglePotentiometerMode() }
         }
-        val btnHome = Button(this).apply {
-            text = "逐轴回零"
+        topBar.addView(btnPotChip)
+        topBar.addView(hSpace(6))
+
+        // Sequential Home Button
+        val btnHome = TextView(this).apply {
+            text = "🏠 回零"
             textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = pillDrawable("#1E3A8A", "#3B82F6", 8)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { triggerSequentialHome() }
         }
-        val btnEstop = Button(this).apply {
+        topBar.addView(btnHome)
+        topBar.addView(hSpace(6))
+
+        // Always-visible High-Contrast Red E-Stop Button
+        val btnEstop = TextView(this).apply {
             text = "🛑 急停"
-            textSize = 11f
-            setBackgroundColor(Color.parseColor("#DC2626"))
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
+            background = pillDrawable("#DC2626", "#FCA5A5", 8)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
             setOnClickListener { triggerEmergencyStop() }
         }
-
-        topBar.addView(space(8))
-        topBar.addView(spMode)
-        topBar.addView(space(6))
-        topBar.addView(edIp, LinearLayout.LayoutParams(210, LinearLayout.LayoutParams.WRAP_CONTENT))
-        topBar.addView(space(4))
-        topBar.addView(edPort, LinearLayout.LayoutParams(95, LinearLayout.LayoutParams.WRAP_CONTENT))
-        topBar.addView(space(6))
-        topBar.addView(btnConnect)
-        topBar.addView(btnPotMode)
-        topBar.addView(btnHome)
         topBar.addView(btnEstop)
         root.addView(topBar)
 
-        // ==================== 2. NAVIGATION TABS + GLOBAL SPEED ====================
-        val navBar = LinearLayout(this).apply {
+        refreshConnectionStatusUi()
+
+        // =========================================================================
+        // 2. BODY: LEFT ANDROID NAVIGATION RAIL (62dp) + RIGHT CONTENT WORKSPACE
+        // =========================================================================
+        val bodyRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#2A303A"))
-            setPadding(16, 4, 16, 4)
-        }
-        val tabFlipper = ViewFlipper(this)
-        val tabNames = listOf("🦾 3D 孪生 & 点动示教", "📝 程序编辑器 (ABB Code)", "🔌 PLC Modbus 联调", "📋 运行日志")
-        val tabButtons = ArrayList<Button>()
-
-        fun selectTab(idx: Int) {
-            tabFlipper.displayedChild = idx
-            for (i in tabButtons.indices) {
-                tabButtons[i].setBackgroundColor(if (i == idx) Color.parseColor("#0066CC") else Color.parseColor("#3B4250"))
-                tabButtons[i].setTextColor(Color.WHITE)
-            }
+            setBackgroundColor(Color.parseColor("#EEF2F6"))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
         }
 
-        for (i in tabNames.indices) {
-            val b = Button(this).apply {
-                text = tabNames[i]
-                textSize = 11f
-                setOnClickListener { selectTab(i) }
-            }
-            tabButtons.add(b)
-            navBar.addView(b)
-            navBar.addView(space(6))
-        }
-
-        val lblSpd = TextView(this).apply {
-            text = "  全局速度: $globalSpeedPct%"
-            setTextColor(Color.parseColor("#FDE68A"))
-            textSize = 12f
-            setTypeface(null, Typeface.BOLD)
-        }
-        val seekSpd = SeekBar(this).apply {
-            max = 90
-            progress = globalSpeedPct - 10
-            layoutParams = LinearLayout.LayoutParams(220, LinearLayout.LayoutParams.WRAP_CONTENT)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    globalSpeedPct = p + 10
-                    lblSpd.text = "  全局速度: $globalSpeedPct%"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        }
-        navBar.addView(lblSpd)
-        navBar.addView(seekSpd)
-        root.addView(navBar)
-
-        // ==================== TAB 0: 3D TWIN + TOUCH JOG ====================
-        val tab0 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(8, 8, 8, 8)
-        }
-
-        // Left: OpenGL ES 3.0 3D Viewport + Camera Bar
-        val leftPane = LinearLayout(this).apply {
+        // Left Navigation Rail (Android Material Landscape Standard)
+        val navRail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.15f)
-            setBackgroundColor(Color.WHITE)
-            setPadding(6, 6, 6, 6)
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.parseColor("#1E242D"))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            layoutParams = LinearLayout.LayoutParams(dp(62), LinearLayout.LayoutParams.MATCH_PARENT)
         }
-        val camBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+
+        pageFlipper = ViewFlipper(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         }
-        val spTheme = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("☀ 工业摄影棚 PBR", "🌙 暗夜科技展厅")
-            )
-            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
-                    glView.setThemeIndex(pos)
-                }
-                override fun onNothingSelected(p: AdapterView<*>?) {}
+
+        val railDefs = listOf(
+            Pair("🦾", "示教"),
+            Pair("📝", "程序"),
+            Pair("🔌", "PLC"),
+            Pair("📋", "日志")
+        )
+
+        fun selectNavPage(idx: Int) {
+            pageFlipper.displayedChild = idx
+            for (i in navItems.indices) {
+                val active = (i == idx)
+                navItems[i].background = if (active) pillDrawable("#0066CC", null, 12) else null
+                navIcons[i].setTextColor(if (active) Color.WHITE else Color.parseColor("#94A3B8"))
+                navLabels[i].setTextColor(if (active) Color.WHITE else Color.parseColor("#94A3B8"))
+                navLabels[i].setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
             }
         }
-        camBar.addView(spTheme)
-        for ((lbl, code) in listOf("透视" to "iso", "正视" to "front", "侧视" to "side", "俯视" to "top")) {
-            camBar.addView(Button(this).apply {
-                text = lbl
+
+        for (i in railDefs.indices) {
+            val itemBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(2), dp(8), dp(2), dp(8))
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(56)).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener { selectNavPage(i) }
+            }
+            val tvIc = TextView(this).apply {
+                text = railDefs[i].first
+                textSize = 16f
+                gravity = Gravity.CENTER
+            }
+            val tvLb = TextView(this).apply {
+                text = railDefs[i].second
                 textSize = 11f
-                setOnClickListener { glView.setCameraPreset(code) }
-            })
+                gravity = Gravity.CENTER
+            }
+            itemBox.addView(tvIc)
+            itemBox.addView(tvLb)
+            navItems.add(itemBox)
+            navIcons.add(tvIc)
+            navLabels.add(tvLb)
+            navRail.addView(itemBox)
         }
-        leftPane.addView(camBar)
+
+        bodyRow.addView(navRail)
+
+        // =========================================================================
+        // PAGE 0: 3D DIGITAL TWIN STAGE (48%) + THUMB TEACH DECK (52%)
+        // =========================================================================
+        val page0 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+
+        // Left: FrameLayout 3D Stage with Floating Camera & Telemetry HUD
+        val stageCard = FrameLayout(this).apply {
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.96f)
+        }
 
         glView = RobotGLSurfaceView(this, kin)
-        leftPane.addView(glView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        tab0.addView(leftPane)
-        tab0.addView(space(8))
+        stageCard.addView(glView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        // Right: Frame + TCP Calibration + 8 Jog Buttons + Gripper + Telemetry
-        val rightScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f)
-            setBackgroundColor(Color.WHITE)
-        }
-        val rightPane = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(12, 10, 12, 10)
-        }
-        rightScroll.addView(rightPane)
-
-        // Frame selector + TCP calibration button
-        val frameRow = LinearLayout(this).apply {
+        // Floating Top Camera & Theme Overlay Bar
+        val hudTop = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(4))
         }
-        val rgFrame = RadioGroup(this).apply { orientation = RadioGroup.HORIZONTAL }
-        for (fname in listOf("Joint", "Base", "Tool", "User")) {
-            val rb = RadioButton(this).apply {
+        var darkTheme = false
+        val btnThemePill = TextView(this).apply {
+            text = "☀ 摄影棚"
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            background = pillDrawable("#CC1E293B", null, 8)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                darkTheme = !darkTheme
+                glView.setThemeIndex(if (darkTheme) 1 else 0)
+                text = if (darkTheme) "🌙 展厅" else "☀ 摄影棚"
+            }
+        }
+        hudTop.addView(btnThemePill)
+        hudTop.addView(hSpace(4))
+        for ((lbl, code) in listOf("透视" to "iso", "正" to "front", "侧" to "side", "俯" to "top")) {
+            hudTop.addView(TextView(this).apply {
+                text = lbl
+                textSize = 10.5f
+                setTextColor(Color.WHITE)
+                background = pillDrawable("#B3334155", null, 7)
+                setPadding(dp(7), dp(4), dp(7), dp(4))
+                setOnClickListener { glView.setCameraPreset(code) }
+            })
+            hudTop.addView(hSpace(3))
+        }
+        stageCard.addView(hudTop, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.START))
+
+        // Floating Bottom Live Telemetry HUD (saves vertical space on right panel!)
+        val hudBot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable("#CC0F172A", "#475569", 8)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
+                setMargins(dp(6), 0, dp(6), dp(6))
+            }
+        }
+        lblHudPose = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#7DD3FC"))
+        }
+        lblHudJoints = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#6EE7B7"))
+        }
+        hudBot.addView(lblHudPose)
+        hudBot.addView(lblHudJoints)
+        stageCard.addView(hudBot)
+        page0.addView(stageCard)
+        page0.addView(hSpace(6))
+
+        // Right: Thumb-Ergonomic Control Deck (fits 100% height with ZERO scrolling required!)
+        val teachCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.04f)
+        }
+
+        // Row 1: Segmented Frame Selector + TCP Calibration Pill + Set User Pill
+        val rowFrame = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32))
+        }
+        val segGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = pillDrawable("#E2E8F0", null, 8)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        framePills.clear()
+        val frameNames = listOf("Joint", "Base", "Tool", "User")
+        for (fname in frameNames) {
+            val pill = TextView(this).apply {
                 text = fname
-                textSize = 12f
-                isChecked = (fname == activeFrame)
-                setOnCheckedChangeListener { _, checked ->
-                    if (checked) {
-                        activeFrame = fname
-                        updateJogButtonLabels()
-                        updateAllDisplays()
-                    }
+                textSize = 11f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+                setOnClickListener {
+                    activeFrame = fname
+                    refreshFramePills()
+                    updateJogButtonLabels()
+                    updateAllDisplays()
                 }
             }
-            rgFrame.addView(rb)
+            framePills.add(pill)
+            segGroup.addView(pill)
         }
-        frameRow.addView(rgFrame)
-        frameRow.addView(Button(this).apply {
-            text = "🎯 TCP与限位标定"
+        refreshFramePills()
+        rowFrame.addView(segGroup)
+        rowFrame.addView(hSpace(5))
+
+        rowFrame.addView(TextView(this).apply {
+            text = "🎯 TCP/限位"
             textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0052A3"))
+            background = pillDrawable("#DBEAFE", "#93C5FD", 8)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 TcpCalibrationDialog(
                     context = this@MainActivity,
@@ -395,57 +517,147 @@ HOME(v60)"""
                 ).show()
             }
         })
-        frameRow.addView(Button(this).apply {
-            text = "标定用户系"
-            textSize = 11f
+        rowFrame.addView(hSpace(4))
+        rowFrame.addView(TextView(this).apply {
+            text = "设User"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#334155"))
+            background = pillDrawable("#F1F5F9", "#CBD5E1", 8)
+            gravity = Gravity.CENTER
+            setPadding(dp(7), 0, dp(7), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.MATCH_PARENT)
             setOnClickListener {
                 tUser = kin.forwardKinematicsFull(qCurr).first[4]
-                appendLog("⚙ 已将当前 TCP 位姿设为 User 用户坐标系")
+                appendLog("⚙ 已将当前 TCP 设为 User 用户坐标系")
                 updateAllDisplays()
             }
         })
-        rightPane.addView(frameRow)
+        teachCard.addView(rowFrame)
 
-        // Step selector row
-        val stepRow = LinearLayout(this).apply {
+        // Row 2: Step Chips (1 / 3 / 5 / 10) + Global Speed Slider
+        val rowStepSpd = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)).apply {
+                topMargin = dp(5)
+            }
         }
-        stepRow.addView(TextView(this).apply { text = "点动步长(mm/°): "; textSize = 12f })
-        for (st in listOf(1.0, 3.0, 5.0, 10.0)) {
-            stepRow.addView(Button(this).apply {
-                text = "${st.toInt()}"
+        rowStepSpd.addView(TextView(this).apply {
+            text = "步长:"
+            textSize = 11f
+            setTextColor(Color.parseColor("#475569"))
+        })
+        stepPills.clear()
+        val stepVals = listOf(1.0, 3.0, 5.0, 10.0)
+        for (sv in stepVals) {
+            val sp = TextView(this).apply {
+                text = "${sv.toInt()}"
                 textSize = 11f
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(24)).apply { leftMargin = dp(3) }
                 setOnClickListener {
-                    stepSize = st
-                    appendLog("⚙ 点动步长已设为 $st mm/°")
+                    stepSize = sv
+                    refreshStepPills()
                 }
+            }
+            stepPills.add(sp)
+            rowStepSpd.addView(sp)
+        }
+        refreshStepPills()
+
+        rowStepSpd.addView(hSpace(8))
+        lblSpeedVal = TextView(this).apply {
+            text = "速度 $globalSpeedPct%"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+        rowStepSpd.addView(lblSpeedVal)
+        val seekSpeed = SeekBar(this).apply {
+            max = 90
+            progress = globalSpeedPct - 10
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    globalSpeedPct = p + 10
+                    lblSpeedVal.text = "速度 $globalSpeedPct%"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        rightPane.addView(stepRow)
+        rowStepSpd.addView(seekSpeed)
+        teachCard.addView(rowStepSpd)
 
-        // 4 Motion Axis Jog Button Pairs (Press & Hold)
-        jogBtnPairs = ArrayList()
+        // Row 3: 4x2 Large Tactile Hold-to-Jog Buttons (fills remaining vertical height!)
+        jogBtnPairs.clear()
+        val jogContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(5)
+                bottomMargin = dp(5)
+            }
+        }
         for (ax in 0..3) {
-            val jRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val bp = makeHoldJogButton(ax, +1)
-            val bm = makeHoldJogButton(ax, -1)
-            jRow.addView(bp, LinearLayout.LayoutParams(0, 96, 1f))
-            jRow.addView(space(8))
-            jRow.addView(bm, LinearLayout.LayoutParams(0, 96, 1f))
-            rightPane.addView(jRow)
+            val jRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                    if (ax > 0) topMargin = dp(5)
+                }
+            }
+            val bm = makeTactileJogButton(ax, -1)
+            val bp = makeTactileJogButton(ax, +1)
+            jRow.addView(bm, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            jRow.addView(hSpace(6))
+            jRow.addView(bp, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+            jogContainer.addView(jRow)
             jogBtnPairs.add(Pair(bp, bm))
         }
         updateJogButtonLabels()
+        teachCard.addView(jogContainer)
 
-        // Gripper Slider
-        val gripRow = LinearLayout(this).apply {
+        // Row 4: Gripper Slider Bar
+        val rowGrip = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            background = pillDrawable("#F8FAFC", "#E2E8F0", 8)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(34))
         }
-        gripRow.addView(TextView(this).apply { text = "夹爪开合: "; textSize = 12f })
-        val bOpen = Button(this).apply { text = "张开100%"; textSize = 11f; setOnClickListener { sliderGrip.progress = 100 } }
-        val bClose = Button(this).apply { text = "闭合0%"; textSize = 11f; setOnClickListener { sliderGrip.progress = 0 } }
+        lblGripVal = TextView(this).apply {
+            text = "夹爪 $gripperPct%"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#334155"))
+        }
+        val bClose = TextView(this).apply {
+            text = "闭合"
+            textSize = 11f
+            setTextColor(Color.parseColor("#0F172A"))
+            background = pillDrawable("#E2E8F0", null, 6)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener {
+                sliderGrip.progress = 0
+                gripperPct = 0
+                lblGripVal.text = "夹爪 0%"
+                syncToHardware()
+                updateAllDisplays()
+            }
+        }
+        val bOpen = TextView(this).apply {
+            text = "张开"
+            textSize = 11f
+            setTextColor(Color.parseColor("#0F172A"))
+            background = pillDrawable("#E2E8F0", null, 6)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener {
+                sliderGrip.progress = 100
+                gripperPct = 100
+                lblGripVal.text = "夹爪 100%"
+                syncToHardware()
+                updateAllDisplays()
+            }
+        }
         sliderGrip = SeekBar(this).apply {
             max = 100
             progress = gripperPct
@@ -453,6 +665,7 @@ HOME(v60)"""
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     gripperPct = p
+                    lblGripVal.text = "夹爪 $p%"
                     if (fromUser && !potMode && !estopActive && !runner.isRunning()) {
                         syncToHardware()
                         updateAllDisplays()
@@ -462,173 +675,181 @@ HOME(v60)"""
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
-        gripRow.addView(bClose)
-        gripRow.addView(sliderGrip)
-        gripRow.addView(bOpen)
-        rightPane.addView(gripRow)
+        rowGrip.addView(lblGripVal)
+        rowGrip.addView(hSpace(6))
+        rowGrip.addView(bClose)
+        rowGrip.addView(sliderGrip)
+        rowGrip.addView(bOpen)
+        teachCard.addView(rowGrip)
 
-        // Potentiometer inversion checkboxes
-        val potRow = LinearLayout(this).apply {
+        page0.addView(teachCard)
+        pageFlipper.addView(page0)
+
+        // =========================================================================
+        // PAGE 1: SPLIT CODE EDITOR (70% FULL HEIGHT) + RIGHT ACTION RAIL (30%)
+        // =========================================================================
+        val page1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(6), dp(6))
         }
-        potRow.addView(TextView(this).apply { text = "电位器反向: "; textSize = 11f })
-        potInvChecks = ArrayList()
-        for (lbl in listOf("A0", "A1", "A2", "A3", "A4")) {
-            val cb = CheckBox(this).apply { text = lbl; textSize = 11f }
-            potInvChecks.add(cb)
-            potRow.addView(cb)
-        }
-        rightPane.addView(potRow)
 
-        // Telemetry Labels
-        lblPose = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextColor(Color.parseColor("#0052A3"))
-            setBackgroundColor(Color.parseColor("#F0F6FC"))
-            setPadding(12, 8, 12, 8)
-        }
-        lblJoints = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 12f
-            setTextColor(Color.parseColor("#065F46"))
-            setBackgroundColor(Color.parseColor("#ECFDF5"))
-            setPadding(12, 8, 12, 8)
-        }
-        lblPotAdc = TextView(this).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            text = "电位器 ADC | A0:--- A1:--- A2:--- A3:--- A4:--- (未开启接管)"
-            setTextColor(Color.parseColor("#92400E"))
-            setBackgroundColor(Color.parseColor("#FFFBEB"))
-            setPadding(12, 8, 12, 8)
-        }
-        rightPane.addView(lblPose)
-        rightPane.addView(lblJoints)
-        rightPane.addView(lblPotAdc)
-        tab0.addView(rightScroll)
-        tabFlipper.addView(tab0)
-
-        // ==================== TAB 1: PROGRAM EDITOR (ABB CODE) ====================
-        val tab1 = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(12, 10, 12, 10)
-            setBackgroundColor(Color.WHITE)
-        }
-        val progCtrlBar = LinearLayout(this).apply {
+        // Left: Full-height Code Card with Line Numbers & Yellow PP Pointer Gutter
+        val codeCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.70f)
         }
-        lblPpInfo = TextView(this).apply {
-            text = "PP 指针: 第 1 行"
-            setTextColor(Color.parseColor("#B45309"))
-            setTypeface(null, Typeface.BOLD)
-            textSize = 13f
-            setPadding(0, 0, 16, 0)
+        val codeScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+            isFillViewport = true
         }
-        val btnPlay = Button(this).apply {
-            text = "▶ 运行 (Play)"
-            setBackgroundColor(Color.parseColor("#059669"))
-            setTextColor(Color.WHITE)
-            setOnClickListener {
-                if (runner.isRunning() && runner.isPaused) {
-                    runner.isPaused = false
-                    appendLog("▶ 继续运行程序")
-                } else {
-                    runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = false)
-                }
-            }
+        val codeInner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
-        val btnPause = Button(this).apply {
-            text = "⏸ 暂停"
-            setOnClickListener {
-                runner.isPaused = true
-                appendLog("⏸ 程序已暂停")
-            }
+        tvLineGutter = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 12.5f
+            gravity = Gravity.END
+            setTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            setPadding(dp(6), dp(8), dp(6), dp(8))
         }
-        val btnStep = Button(this).apply {
-            text = "⏭ 单步"
-            setOnClickListener {
-                runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = true)
-            }
-        }
-        val btnPpMain = Button(this).apply {
-            text = "PP 移至 Main"
-            setOnClickListener {
-                if (!runner.isRunning()) {
-                    currentPpLine = 1
-                    lblPpInfo.text = "PP 指针: 第 1 行"
-                }
-            }
-        }
-        val btnStopProg = Button(this).apply {
-            text = "⏹ 停止"
-            setBackgroundColor(Color.parseColor("#DC2626"))
-            setTextColor(Color.WHITE)
-            setOnClickListener { runner.stop() }
-        }
-        progCtrlBar.addView(lblPpInfo)
-        progCtrlBar.addView(btnPlay)
-        progCtrlBar.addView(btnPause)
-        progCtrlBar.addView(btnStep)
-        progCtrlBar.addView(btnPpMain)
-        progCtrlBar.addView(btnStopProg)
-        tab1.addView(progCtrlBar)
-
-        val insBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        insBar.addView(Button(this).apply {
-            text = "+ 插入 MOVJ"
-            textSize = 11f
-            setOnClickListener {
-                appendProgramLine("MOVJ(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, 60)")
-            }
-        })
-        insBar.addView(Button(this).apply {
-            text = "+ 插入 MOVL"
-            textSize = 11f
-            setOnClickListener {
-                appendProgramLine("MOVL(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, v40)")
-            }
-        })
-        insBar.addView(Button(this).apply {
-            text = "+ 插入 GRIPPER"
-            textSize = 11f
-            setOnClickListener { appendProgramLine("GRIPPER($gripperPct)") }
-        })
-        insBar.addView(Button(this).apply {
-            text = "+ 插入 HOME"
-            textSize = 11f
-            setOnClickListener { appendProgramLine("HOME(v60)") }
-        })
-        insBar.addView(Button(this).apply {
-            text = "恢复示例程序"
-            textSize = 11f
-            setOnClickListener { edProgram.setText(defaultDemoProgram) }
-        })
-        tab1.addView(insBar)
-
         edProgram = EditText(this).apply {
             setText(getPrefs().getString("saved_program", defaultDemoProgram))
             typeface = Typeface.MONOSPACE
-            textSize = 13f
+            textSize = 12.5f
             gravity = Gravity.TOP or Gravity.START
-            setBackgroundColor(Color.parseColor("#F8FAFC"))
-            setPadding(14, 12, 14, 12)
+            background = null
+            setTextColor(Color.parseColor("#0F172A"))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshCodeGutter() }
+                override fun afterTextChanged(s: Editable?) {}
+            })
         }
-        tab1.addView(edProgram, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        tabFlipper.addView(tab1)
+        codeInner.addView(tvLineGutter)
+        codeInner.addView(edProgram)
+        codeScroll.addView(codeInner)
+        codeCard.addView(codeScroll)
+        page1.addView(codeCard)
+        page1.addView(hSpace(6))
 
-        // ==================== TAB 2: PLC MODBUS CONSOLE ====================
-        val tab2 = LinearLayout(this).apply {
+        // Right: Vertical Execution & Quick-Insert Sidebar
+        val codeSide = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(16, 14, 16, 14)
-            setBackgroundColor(Color.WHITE)
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.30f)
         }
-        val plcCfgRow = LinearLayout(this).apply {
+        lblPpBadge = TextView(this).apply {
+            text = "PP 指针: 第 1 行"
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#92400E"))
+            background = pillDrawable("#FEF3C7", "#F59E0B", 8)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+        codeSide.addView(lblPpBadge)
+        codeSide.addView(vSpace(6))
+
+        // Play & Pause Row
+        val runRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        runRow.addView(makeActionPill("▶ 运行", "#059669", "#FFFFFF") {
+            if (runner.isRunning() && runner.isPaused) {
+                runner.isPaused = false
+                appendLog("▶ 继续运行程序")
+            } else {
+                runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = false)
+            }
+        }, LinearLayout.LayoutParams(0, dp(38), 1.3f))
+        runRow.addView(hSpace(5))
+        runRow.addView(makeActionPill("⏸ 暂停", "#E2E8F0", "#0F172A") {
+            runner.isPaused = true
+            appendLog("⏸ 程序已暂停")
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        codeSide.addView(runRow)
+        codeSide.addView(vSpace(5))
+
+        // Step & Stop Row
+        val stepStopRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        stepStopRow.addView(makeActionPill("⏭ 单步", "#DBEAFE", "#1E40AF") {
+            runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = true)
+        }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        stepStopRow.addView(hSpace(5))
+        stepStopRow.addView(makeActionPill("⏹ 停止", "#DC2626", "#FFFFFF") {
+            runner.stop()
+        }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        codeSide.addView(stepStopRow)
+        codeSide.addView(vSpace(5))
+
+        codeSide.addView(makeActionPill("PP 归位至第 1 行", "#F1F5F9", "#334155") {
+            if (!runner.isRunning()) {
+                currentPpLine = 1
+                lblPpBadge.text = "PP 指针: 第 1 行"
+                refreshCodeGutter()
+            }
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)))
+        codeSide.addView(vSpace(8))
+
+        // Quick-insert 2x2 Grid
+        val insRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        insRow1.addView(makeActionPill("+ MOVJ", "#EFF6FF", "#1D4ED8") {
+            appendProgramLine("MOVJ(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, 60)")
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        insRow1.addView(hSpace(5))
+        insRow1.addView(makeActionPill("+ MOVL", "#EFF6FF", "#1D4ED8") {
+            appendProgramLine("MOVL(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, v40)")
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        codeSide.addView(insRow1)
+        codeSide.addView(vSpace(5))
+
+        val insRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        insRow2.addView(makeActionPill("+ 夹爪", "#F0FDF4", "#15803D") {
+            appendProgramLine("GRIPPER($gripperPct)")
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        insRow2.addView(hSpace(5))
+        insRow2.addView(makeActionPill("+ HOME", "#F0FDF4", "#15803D") {
+            appendProgramLine("HOME(v60)")
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        codeSide.addView(insRow2)
+        codeSide.addView(vSpace(5))
+
+        codeSide.addView(makeActionPill("恢复示例程序", "#F8FAFC", "#64748B") {
+            edProgram.setText(defaultDemoProgram)
+            currentPpLine = 1
+            lblPpBadge.text = "PP 指针: 第 1 行"
+            refreshCodeGutter()
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
+
+        page1.addView(codeSide)
+        pageFlipper.addView(page1)
+
+        // =========================================================================
+        // PAGE 2: PLC MODBUS TCP CONSOLE (2-COLUMN MATERIAL CARDS)
+        // =========================================================================
+        val page2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
+
+        val plcLeft = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        plcLeft.addView(TextView(this).apply {
+            text = "1. PLC Modbus TCP 通道配置"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        })
+        plcLeft.addView(vSpace(8))
+
         val spPlcMode = Spinner(this).apply {
             adapter = ArrayAdapter(
                 this@MainActivity,
@@ -636,140 +857,325 @@ HOME(v60)"""
                 listOf("Android 直连 Modbus TCP (网口/Wi-Fi)", "R3/ESP32 主站代读写 TCP (W5500)")
             )
         }
-        val edPlcIp = EditText(this).apply { setText(plc.tcpIp); textSize = 13f }
-        val edPlcPort = EditText(this).apply { setText(plc.tcpPort.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f }
-        val edPlcId = EditText(this).apply { setText(plc.slaveId.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f }
-        val btnApplyPlc = Button(this).apply {
-            text = "应用 PLC 配置"
-            setOnClickListener {
-                plc.mode = if (spPlcMode.selectedItemPosition == 0) PlcModbusClient.Mode.DIRECT_TCP else PlcModbusClient.Mode.BOARD_RELAY_TCP
-                plc.tcpIp = edPlcIp.text.toString().trim()
-                plc.tcpPort = edPlcPort.text.toString().toIntOrNull() ?: 502
-                plc.slaveId = edPlcId.text.toString().toIntOrNull() ?: 1
-                plc.close()
-                appendLog("⚙ 已更新 PLC 配置: ${plc.mode} -> ${plc.tcpIp}:${plc.tcpPort} (ID=${plc.slaveId})")
-            }
-        }
-        plcCfgRow.addView(spPlcMode)
-        plcCfgRow.addView(space(8))
-        plcCfgRow.addView(TextView(this).apply { text = "PLC IP:" })
-        plcCfgRow.addView(edPlcIp, LinearLayout.LayoutParams(240, LinearLayout.LayoutParams.WRAP_CONTENT))
-        plcCfgRow.addView(TextView(this).apply { text = "端口:" })
-        plcCfgRow.addView(edPlcPort, LinearLayout.LayoutParams(110, LinearLayout.LayoutParams.WRAP_CONTENT))
-        plcCfgRow.addView(TextView(this).apply { text = "站号:" })
-        plcCfgRow.addView(edPlcId, LinearLayout.LayoutParams(90, LinearLayout.LayoutParams.WRAP_CONTENT))
-        plcCfgRow.addView(btnApplyPlc)
-        tab2.addView(plcCfgRow)
+        plcLeft.addView(spPlcMode)
+        plcLeft.addView(vSpace(8))
 
-        val plcRwRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val plcNetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val edPlcIp = EditText(this).apply {
+            setText(plc.tcpIp); textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        val edRegAddr = EditText(this).apply { setText("0"); inputType = InputType.TYPE_CLASS_NUMBER }
-        val edRegVal = EditText(this).apply { setText("1"); inputType = InputType.TYPE_CLASS_NUMBER }
-        val btnReadHr = Button(this).apply {
-            text = "读保持寄存器 (FC03)"
-            setOnClickListener {
-                val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val (vals, isSim) = plc.readHolding(addr, 4)
-                    withContext(Dispatchers.Main) {
-                        val msg = if (vals.isEmpty()) "❌ 读取 HR$addr..${addr + 3} 失败" else "✅ HR$addr..${addr + 3} = $vals ${if (isSim) "(仿真)" else ""}"
-                        tvPlcResult.text = msg
-                        appendLog(msg)
-                    }
+        val edPlcPort = EditText(this).apply {
+            setText(plc.tcpPort.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val edPlcId = EditText(this).apply {
+            setText(plc.slaveId.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        plcNetRow.addView(labeledBox("PLC IP 地址", edPlcIp, 1.8f))
+        plcNetRow.addView(labeledBox("端口", edPlcPort, 0.9f))
+        plcNetRow.addView(labeledBox("从站 ID", edPlcId, 0.8f))
+        plcLeft.addView(plcNetRow)
+        plcLeft.addView(vSpace(10))
+
+        plcLeft.addView(makeActionPill("保存并应用 PLC 配置", "#0066CC", "#FFFFFF") {
+            plc.mode = if (spPlcMode.selectedItemPosition == 0) PlcModbusClient.Mode.DIRECT_TCP else PlcModbusClient.Mode.BOARD_RELAY_TCP
+            plc.tcpIp = edPlcIp.text.toString().trim()
+            plc.tcpPort = edPlcPort.text.toString().toIntOrNull() ?: 502
+            plc.slaveId = edPlcId.text.toString().toIntOrNull() ?: 1
+            plc.close()
+            val msg = "⚙ 已更新 PLC 配置: ${plc.tcpIp}:${plc.tcpPort} (ID=${plc.slaveId})"
+            tvPlcResult.text = msg
+            appendLog(msg)
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(38)))
+        page2.addView(plcLeft)
+        page2.addView(hSpace(8))
+
+        val plcRight = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        plcRight.addView(TextView(this).apply {
+            text = "2. 在线寄存器与线圈读写测试"
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        })
+        plcRight.addView(vSpace(8))
+
+        val rwInputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val edRegAddr = EditText(this).apply {
+            setText("0"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val edRegVal = EditText(this).apply {
+            setText("1"); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        rwInputRow.addView(labeledBox("起始地址 (HR / Coil)", edRegAddr, 1f))
+        rwInputRow.addView(labeledBox("写入值 (数值 / 1或0)", edRegVal, 1f))
+        plcRight.addView(rwInputRow)
+        plcRight.addView(vSpace(8))
+
+        val rwBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rwBtnRow.addView(makeActionPill("读 HR0..3", "#DBEAFE", "#1E40AF") {
+            val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (vals, isSim) = plc.readHolding(addr, 4)
+                withContext(Dispatchers.Main) {
+                    val msg = if (vals.isEmpty()) "❌ 读取 HR$addr..${addr + 3} 失败" else "✅ HR$addr..${addr + 3} = $vals ${if (isSim) "(仿真)" else ""}"
+                    tvPlcResult.text = msg
+                    appendLog(msg)
                 }
             }
-        }
-        val btnWriteHr = Button(this).apply {
-            text = "写寄存器 (FC06)"
-            setOnClickListener {
-                val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
-                val v = edRegVal.text.toString().toIntOrNull() ?: 0
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val (ok, isSim) = plc.writeHolding(addr, v)
-                    withContext(Dispatchers.Main) {
-                        val msg = if (ok) "✅ 写入 HR$addr = $v 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 HR$addr 失败"
-                        tvPlcResult.text = msg
-                        appendLog(msg)
-                    }
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        rwBtnRow.addView(hSpace(6))
+        rwBtnRow.addView(makeActionPill("写寄存器", "#059669", "#FFFFFF") {
+            val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            val v = edRegVal.text.toString().toIntOrNull() ?: 0
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (ok, isSim) = plc.writeHolding(addr, v)
+                withContext(Dispatchers.Main) {
+                    val msg = if (ok) "✅ 写入 HR$addr = $v 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 HR$addr 失败"
+                    tvPlcResult.text = msg
+                    appendLog(msg)
                 }
             }
-        }
-        val btnWriteCoil = Button(this).apply {
-            text = "写线圈 ON (FC05)"
-            setOnClickListener {
-                val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
-                val st = (edRegVal.text.toString().toIntOrNull() ?: 1) != 0
-                lifecycleScope.launch(Dispatchers.IO) {
-                    val (ok, isSim) = plc.writeCoil(addr, st)
-                    withContext(Dispatchers.Main) {
-                        val msg = if (ok) "✅ 写入 Coil$addr = $st 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 Coil$addr 失败"
-                        tvPlcResult.text = msg
-                        appendLog(msg)
-                    }
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        rwBtnRow.addView(hSpace(6))
+        rwBtnRow.addView(makeActionPill("写线圈", "#0F766E", "#FFFFFF") {
+            val addr = edRegAddr.text.toString().toIntOrNull() ?: 0
+            val st = (edRegVal.text.toString().toIntOrNull() ?: 1) != 0
+            lifecycleScope.launch(Dispatchers.IO) {
+                val (ok, isSim) = plc.writeCoil(addr, st)
+                withContext(Dispatchers.Main) {
+                    val msg = if (ok) "✅ 写入 Coil$addr = $st 成功 ${if (isSim) "(仿真)" else ""}" else "❌ 写入 Coil$addr 失败"
+                    tvPlcResult.text = msg
+                    appendLog(msg)
                 }
             }
-        }
-        plcRwRow.addView(TextView(this).apply { text = "地址:" })
-        plcRwRow.addView(edRegAddr, LinearLayout.LayoutParams(100, LinearLayout.LayoutParams.WRAP_CONTENT))
-        plcRwRow.addView(TextView(this).apply { text = "写入值:" })
-        plcRwRow.addView(edRegVal, LinearLayout.LayoutParams(120, LinearLayout.LayoutParams.WRAP_CONTENT))
-        plcRwRow.addView(btnReadHr)
-        plcRwRow.addView(btnWriteHr)
-        plcRwRow.addView(btnWriteCoil)
-        tab2.addView(plcRwRow)
+        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        plcRight.addView(rwBtnRow)
+        plcRight.addView(vSpace(10))
 
         tvPlcResult = TextView(this).apply {
-            text = "PLC 通信状态：就绪"
-            typeface = Typeface.MONOSPACE
-            textSize = 13f
-            setBackgroundColor(Color.parseColor("#F1F5F9"))
-            setPadding(16, 14, 16, 14)
-        }
-        tab2.addView(tvPlcResult)
-        tabFlipper.addView(tab2)
-
-        // ==================== TAB 3: CONTROLLER EVENT LOG ====================
-        val tab3 = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(10, 10, 10, 10)
-            setBackgroundColor(Color.WHITE)
-        }
-        tab3.addView(Button(this).apply {
-            text = "清空日志"
-            setOnClickListener { tvLog.text = "" }
-        })
-        logScroll = ScrollView(this)
-        tvLog = TextView(this).apply {
+            text = "PLC 通信状态：就绪（未连接 PLC 时自动运行仿真反馈）"
             typeface = Typeface.MONOSPACE
             textSize = 12f
             setTextColor(Color.parseColor("#1E293B"))
-            setPadding(10, 10, 10, 10)
+            background = pillDrawable("#F8FAFC", "#E2E8F0", 8)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        plcRight.addView(tvPlcResult, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        page2.addView(plcRight)
+        pageFlipper.addView(page2)
+
+        // =========================================================================
+        // PAGE 3: CONTROLLER EVENT LOG CONSOLE
+        // =========================================================================
+        val page3 = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        val logCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
+        }
+        val logHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        logHeader.addView(TextView(this).apply {
+            text = "控制器事件与通信日志"
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        logHeader.addView(makeActionPill("清空日志", "#F1F5F9", "#475569") {
+            tvLog.text = ""
+        }, LinearLayout.LayoutParams(dp(84), dp(30)))
+        logCard.addView(logHeader)
+        logCard.addView(vSpace(6))
+
+        logScroll = ScrollView(this).apply {
+            background = pillDrawable("#0F172A", null, 8)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        tvLog = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
         }
         logScroll.addView(tvLog)
-        tab3.addView(logScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        tabFlipper.addView(tab3)
+        logCard.addView(logScroll)
+        page3.addView(logCard)
+        pageFlipper.addView(page3)
 
-        root.addView(tabFlipper, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        selectTab(0)
+        bodyRow.addView(pageFlipper)
+        root.addView(bodyRow)
+
+        selectNavPage(0)
         return root
     }
 
+    // ==================== CONNECTION & POTENTIOMETER CONFIG DIALOG ====================
+    private fun showConnectionDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(12), dp(16), dp(8))
+        }
+
+        val spMode = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("Wi-Fi / 以太网 UDP (端口 8888)", "Modbus TCP (端口 502)")
+            )
+            setSelection(connModeIdx)
+        }
+        box.addView(TextView(this).apply { text = "通信协议"; textSize = 11f; setTextColor(Color.parseColor("#475569")) })
+        box.addView(spMode)
+        box.addView(vSpace(6))
+
+        val netRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val edIp = EditText(this).apply {
+            setText(boardIp); textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val edPort = EditText(this).apply {
+            setText(boardPort.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        val edId = EditText(this).apply {
+            setText(boardSlaveId.toString()); inputType = InputType.TYPE_CLASS_NUMBER; textSize = 13f; setSingleLine(true)
+            background = pillDrawable("#F8FAFC", "#CBD5E1", 6); setPadding(dp(8), dp(6), dp(8), dp(6))
+        }
+        spMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                if (pos == 0 && edPort.text.toString() == "502") edPort.setText("8888")
+                if (pos == 1 && edPort.text.toString() == "8888") edPort.setText("502")
+            }
+            override fun onNothingSelected(p: AdapterView<*>?) {}
+        }
+        netRow.addView(labeledBox("控制板 IP", edIp, 1.8f))
+        netRow.addView(labeledBox("端口", edPort, 0.9f))
+        netRow.addView(labeledBox("站号 ID", edId, 0.7f))
+        box.addView(netRow)
+        box.addView(vSpace(8))
+
+        box.addView(TextView(this).apply {
+            text = "外置 5 路电位器 (A0~A4) 方向反转："
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#334155"))
+        })
+        val invRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val chks = Array(5) { idx ->
+            CheckBox(this).apply {
+                text = listOf("A0(J1)", "A1(J2)", "A2(J3)", "A3(J4)", "A4(爪)")[idx]
+                textSize = 11f
+                isChecked = potInverted[idx]
+                setOnCheckedChangeListener { _, isChecked -> potInverted[idx] = isChecked }
+            }
+        }
+        for (c in chks) invRow.addView(c, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        box.addView(invRow)
+
+        val actionLabel = if (board.connected) "🔌 断开当前连接" else "⚡ 连接控制板"
+        AlertDialog.Builder(this)
+            .setTitle("控制板网络连接与电位器配置")
+            .setView(box)
+            .setPositiveButton(actionLabel) { _, _ ->
+                connModeIdx = spMode.selectedItemPosition
+                boardIp = edIp.text.toString().trim().ifEmpty { "192.168.1.177" }
+                boardPort = edPort.text.toString().toIntOrNull() ?: (if (connModeIdx == 0) 8888 else 502)
+                boardSlaveId = edId.text.toString().toIntOrNull() ?: 1
+                saveSettings()
+                toggleBoardConnection()
+            }
+            .setNegativeButton("关闭", null)
+            .show()
+    }
+
+    private fun refreshConnectionStatusUi() {
+        val protoTag = if (connModeIdx == 0) "UDP" else "MB-TCP"
+        btnConnChip.text = "$protoTag $boardIp:$boardPort ▾"
+        when {
+            estopActive -> {
+                lblStatusPill.text = "🛑 急停锁定"
+                lblStatusPill.background = pillDrawable("#7F1D1D", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#FCA5A5"))
+            }
+            potMode -> {
+                lblStatusPill.text = "🎛 电位器接管"
+                lblStatusPill.background = pillDrawable("#78350F", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#FDE68A"))
+            }
+            board.connected -> {
+                val bName = if (board.isEsp32) "ESP32-S3" else "Uno R3"
+                lblStatusPill.text = "● $bName 在线"
+                lblStatusPill.background = pillDrawable("#064E3B", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#6EE7B7"))
+            }
+            else -> {
+                lblStatusPill.text = "● 离线仿真"
+                lblStatusPill.background = pillDrawable("#1E3A5F", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#93C5FD"))
+            }
+        }
+        btnPotChip.text = if (potMode) "🎛 手轮:开" else "🎛 手轮:关"
+        btnPotChip.background = if (potMode) pillDrawable("#D97706", "#FDE68A", 8) else pillDrawable("#21262D", "#30363D", 8)
+        btnPotChip.setTextColor(if (potMode) Color.WHITE else Color.parseColor("#CBD5E1"))
+    }
+
+    private fun refreshFramePills() {
+        val names = listOf("Joint", "Base", "Tool", "User")
+        for (i in framePills.indices) {
+            val active = (names[i] == activeFrame)
+            framePills[i].background = if (active) pillDrawable("#FFFFFF", "#CBD5E1", 6) else null
+            framePills[i].setTextColor(if (active) Color.parseColor("#0066CC") else Color.parseColor("#475569"))
+            framePills[i].setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
+    private fun refreshStepPills() {
+        val vals = listOf(1.0, 3.0, 5.0, 10.0)
+        for (i in stepPills.indices) {
+            val active = (kotlin.math.abs(vals[i] - stepSize) < 0.05)
+            stepPills[i].background = if (active) pillDrawable("#0066CC", null, 6) else pillDrawable("#F1F5F9", "#CBD5E1", 6)
+            stepPills[i].setTextColor(if (active) Color.WHITE else Color.parseColor("#334155"))
+            stepPills[i].setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun makeHoldJogButton(axis: Int, dir: Int): Button {
-        return Button(this).apply {
-            textSize = 13f
+    private fun makeTactileJogButton(axis: Int, dir: Int): TextView {
+        val normalBg = if (dir > 0) pillDrawable("#EFF6FF", "#93C5FD", 10) else pillDrawable("#F8FAFC", "#CBD5E1", 10)
+        val pressedBg = pillDrawable("#0066CC", "#0052A3", 10)
+        val normalFg = if (dir > 0) Color.parseColor("#1E3A8A") else Color.parseColor("#1E293B")
+
+        return TextView(this).apply {
+            textSize = 13.5f
             setTypeface(null, Typeface.BOLD)
-            setOnTouchListener { v, event ->
+            gravity = Gravity.CENTER
+            background = normalBg
+            setTextColor(normalFg)
+            setOnTouchListener { _, event ->
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         if (potMode) {
-                            appendLog("⚠ 当前处于电位器手轮接管模式，请先关闭顶栏[电位器]开关再点动")
+                            appendLog("⚠ 当前处于电位器手轮接管模式，请先关闭顶栏[手轮]再点动")
                             return@setOnTouchListener true
                         }
                         if (estopActive || runner.isRunning()) return@setOnTouchListener true
-                        v.isPressed = true
+                        background = pressedBg
+                        setTextColor(Color.WHITE)
                         activeJogAxis = axis
                         activeJogDir = dir
                         performSingleJogStep(axis, dir)
@@ -777,7 +1183,8 @@ HOME(v60)"""
                         true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        v.isPressed = false
+                        background = normalBg
+                        setTextColor(normalFg)
                         activeJogAxis = -1
                         mainHandler.removeCallbacks(jogRepeatRunnable)
                         true
@@ -811,7 +1218,9 @@ HOME(v60)"""
                 activeJogAxis = -1
                 mainHandler.removeCallbacks(jogRepeatRunnable)
                 val axName = listOf("J1底座", "J2大臂", "J3小臂", "J4腕俯仰")[axis]
-                updateStatusPill("⚠ 防撞限位拦截: $axName 已达极限", "#78350F", "#FDE68A")
+                lblStatusPill.text = "⚠ 限位: $axName 达极限"
+                lblStatusPill.background = pillDrawable("#78350F", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#FDE68A"))
             } else {
                 qCurr[axis] = raw
             }
@@ -824,7 +1233,9 @@ HOME(v60)"""
             if (!ik.ok) {
                 activeJogAxis = -1
                 mainHandler.removeCallbacks(jogRepeatRunnable)
-                updateStatusPill("⚠ 限位拦截: ${ik.message}", "#78350F", "#FDE68A")
+                lblStatusPill.text = "⚠ 限位拦截"
+                lblStatusPill.background = pillDrawable("#78350F", null, 8)
+                lblStatusPill.setTextColor(Color.parseColor("#FDE68A"))
                 return
             }
             qCurr = ik.qDeg
@@ -833,39 +1244,34 @@ HOME(v60)"""
         updateAllDisplays()
     }
 
-    private fun toggleBoardConnection(modeIdx: Int, ip: String, port: Int) {
+    private fun toggleBoardConnection() {
         if (board.connected) {
             runner.stop()
             potMode = false
-            btnPotMode.text = "🎛 电位器: 关"
             board.disconnect()
-            btnConnect.text = "连接板卡"
-            updateStatusPill("● 离线仿真 (Motors SIM)", "#1E3A5F", "#93C5FD")
+            refreshConnectionStatusUi()
             appendLog("🔌 已断开与控制板的连接")
             return
         }
-        getPrefs().edit().putString("board_ip", ip.trim()).putInt("board_port", port).apply()
-        btnConnect.isEnabled = false
+        lblStatusPill.text = "⏳ 连接中..."
         lifecycleScope.launch(Dispatchers.IO) {
             try {
-                if (modeIdx == 0) {
-                    board.connectUdp(ip, port)
+                if (connModeIdx == 0) {
+                    board.connectUdp(boardIp, boardPort)
                 } else {
-                    board.connectModbusTcp(ip, port, 1)
+                    board.connectModbusTcp(boardIp, boardPort, boardSlaveId)
                 }
                 withContext(Dispatchers.Main) {
-                    btnConnect.isEnabled = true
-                    btnConnect.text = "断开板卡"
                     estopActive = false
+                    refreshConnectionStatusUi()
                     val bName = if (board.isEsp32) "ESP32-S3" else "Uno R3"
-                    val tag = if (modeIdx == 0) "UDP $ip:$port" else "MB-TCP $ip:$port"
-                    updateStatusPill("● $bName ON ($tag)", "#064E3B", "#6EE7B7")
+                    val tag = if (connModeIdx == 0) "UDP $boardIp:$boardPort" else "MB-TCP $boardIp:$boardPort"
                     appendLog("✅ 已连接 $bName 控制板 ($tag, ADC量程=${board.adcMax.toInt()})")
                     syncToHardware()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    btnConnect.isEnabled = true
+                    refreshConnectionStatusUi()
                     appendLog("❌ 连接失败: ${e.message}")
                     Toast.makeText(this@MainActivity, e.message ?: "连接失败", Toast.LENGTH_LONG).show()
                 }
@@ -875,7 +1281,7 @@ HOME(v60)"""
 
     private fun togglePotentiometerMode() {
         if (!board.connected) {
-            Toast.makeText(this, "请先通过 Wi-Fi UDP 或 Modbus TCP 连接控制板", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请先点击顶栏连接框接入控制板", Toast.LENGTH_SHORT).show()
             return
         }
         val targetState = !potMode
@@ -884,17 +1290,11 @@ HOME(v60)"""
             withContext(Dispatchers.Main) {
                 if (ok) {
                     potMode = targetState
-                    btnPotMode.text = if (potMode) "🎛 电位器: 开" else "🎛 电位器: 关"
-                    if (potMode) {
-                        estopActive = false
-                        updateStatusPill("🎛 电位器手轮接管中 (A0~A4 同步3D)", "#92400E", "#FDE68A")
-                        appendLog("🎛 已开启外置 5 路电位器同步控制 (A0~A4 -> 舵机 + 3D孪生)")
-                    } else {
-                        updateStatusPill("● 控制板在线", "#064E3B", "#6EE7B7")
-                        appendLog("🎛 已关闭外置电位器接管")
-                    }
+                    if (potMode) estopActive = false
+                    refreshConnectionStatusUi()
+                    appendLog(if (potMode) "🎛 已开启外置 5 路电位器同步控制" else "🎛 已关闭外置电位器接管")
                 } else {
-                    appendLog("⚠ 切换电位器模式未收到控制板应答，请确认已烧录 v13+ 固件")
+                    appendLog("⚠ 切换电位器模式未收到应答，请确认已烧录 v13+ 固件")
                 }
             }
         }
@@ -902,21 +1302,21 @@ HOME(v60)"""
 
     private fun onPotTelemetryReceived(adcs: IntArray) {
         if (!potMode || adcs.size < 5) return
-        lblPotAdc.text = "电位器 ADC | A0:${adcs[0]}  A1:${adcs[1]}  A2:${adcs[2]}  A3:${adcs[3]}  A4:${adcs[4]}"
         val maxF = maxOf(1023.0, board.adcMax)
         val maxI = maxF.roundToInt()
         val qNew = qCurr.copyOf()
         for (i in 0..3) {
-            val raw = if (potInvChecks[i].isChecked) (maxI - adcs[i]) else adcs[i]
+            val raw = if (potInverted[i]) (maxI - adcs[i]) else adcs[i]
             val servoDeg = (raw / maxF) * kin.servoMaxAngle
             val kinDeg = (servoDeg - kin.jointOffsets[i]) * kin.jointDirs[i]
             qNew[i] = kinDeg.coerceIn(kin.jointLimits[i][0], kin.jointLimits[i][1])
         }
-        val rawG = if (potInvChecks[4].isChecked) (maxI - adcs[4]) else adcs[4]
+        val rawG = if (potInverted[4]) (maxI - adcs[4]) else adcs[4]
         val grip = ((rawG / maxF) * 100.0).roundToInt().coerceIn(0, 100)
         qCurr = qNew
         gripperPct = grip
         sliderGrip.progress = grip
+        lblGripVal.text = "夹爪 $grip%"
         updateAllDisplays()
     }
 
@@ -927,7 +1327,7 @@ HOME(v60)"""
         }
         if (potMode) {
             potMode = false
-            btnPotMode.text = "🎛 电位器: 关"
+            refreshConnectionStatusUi()
         }
         runner.start(lifecycleScope, "HOME($globalSpeedPct)", startLine = 1, singleStep = false)
     }
@@ -936,8 +1336,7 @@ HOME(v60)"""
         runner.stop()
         estopActive = true
         potMode = false
-        btnPotMode.text = "🎛 电位器: 关"
-        updateStatusPill("🛑 急停锁定 E-STOP", "#7F1D1D", "#FCA5A5")
+        refreshConnectionStatusUi()
         appendLog("🛑 触发急停 (E-STOP)，已切断运动输出！")
         if (board.connected) {
             lifecycleScope.launch(Dispatchers.IO) { board.emergencyStop() }
@@ -967,20 +1366,53 @@ HOME(v60)"""
     private fun updateAllDisplays() {
         val (frames, flange) = kin.forwardKinematicsFull(qCurr)
         val pv = kin.poseVector(qCurr)
-        lblPose.text = "TCP[${kin.tcpName}] | X:${"%.1f".format(pv[0])} Y:${"%.1f".format(pv[1])} Z:${"%.1f".format(pv[2])}mm | Pitch:${"%.1f".format(pv[3])}°"
-        lblJoints.text = "关节 | J1:${"%.1f".format(qCurr[0])}° J2:${"%.1f".format(qCurr[1])}° J3:${"%.1f".format(qCurr[2])}° J4:${"%.1f".format(qCurr[3])}° | 夹爪:$gripperPct%"
+        lblHudPose.text = "TCP[${kin.tcpName}] X:${"%.1f".format(pv[0])} Y:${"%.1f".format(pv[1])} Z:${"%.1f".format(pv[2])} | P:${"%.1f".format(pv[3])}°"
+        lblHudJoints.text = "J1:${"%.1f".format(qCurr[0])}° J2:${"%.1f".format(qCurr[1])}° J3:${"%.1f".format(qCurr[2])}° J4:${"%.1f".format(qCurr[3])}°"
         glView.updateScene(frames, activeFrame, tUser, extractWaypointsXyz(), gripperPct.toDouble(), flange)
+    }
+
+    private fun refreshCodeGutter() {
+        val totalLines = maxOf(1, edProgram.text.toString().lines().size)
+        val sb = StringBuilder()
+        for (ln in 1..totalLines) {
+            if (ln == currentPpLine) sb.append("▶$ln") else sb.append(" $ln")
+            if (ln < totalLines) sb.append('\n')
+        }
+        tvLineGutter.text = sb.toString()
     }
 
     private fun appendProgramLine(stmt: String) {
         val cur = edProgram.text.toString().trimEnd()
         edProgram.setText(if (cur.isEmpty()) stmt else "$cur\n$stmt")
+        refreshCodeGutter()
     }
 
-    private fun updateStatusPill(text: String, bgHex: String, fgHex: String) {
-        lblStatusPill.text = text
-        lblStatusPill.setBackgroundColor(Color.parseColor(bgHex))
-        lblStatusPill.setTextColor(Color.parseColor(fgHex))
+    private fun makeActionPill(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11.5f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor(fgHex))
+            background = pillDrawable(bgHex, null, 8)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun labeledBox(label: String, field: View, weight: Float): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, weight)
+            setPadding(dp(3), 0, dp(3), 0)
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#475569"))
+            })
+            field.layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            addView(field)
+        }
     }
 
     private fun appendLog(msg: String) {
@@ -989,14 +1421,22 @@ HOME(v60)"""
         logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun space(dp: Int): View = View(this).apply {
-        layoutParams = LinearLayout.LayoutParams(dp, dp)
+    private fun hSpace(dpVal: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(dpVal), dp(1))
+    }
+
+    private fun vSpace(dpVal: Int): View = View(this).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(1), dp(dpVal))
     }
 
     private fun getPrefs() = getSharedPreferences("omnicore_pendant_prefs", Context.MODE_PRIVATE)
 
     private fun saveSettings() {
         getPrefs().edit()
+            .putInt("conn_mode", connModeIdx)
+            .putString("board_ip", boardIp)
+            .putInt("board_port", boardPort)
+            .putInt("board_id", boardSlaveId)
             .putString("tcp_name", kin.tcpName)
             .putFloat("tcp_x", kin.tcpXyz[0].toFloat())
             .putFloat("tcp_y", kin.tcpXyz[1].toFloat())
@@ -1008,11 +1448,16 @@ HOME(v60)"""
             .putFloat("j4_lo", kin.jointLimits[3][0].toFloat())
             .putFloat("j4_hi", kin.jointLimits[3][1].toFloat())
             .apply()
-        appendLog("💾 已保存 TCP [${kin.tcpName}] 与 J4 防撞软限位 [${kin.jointLimits[3][0]}°, ${kin.jointLimits[3][1]}°]")
+        refreshConnectionStatusUi()
+        appendLog("💾 已保存网络与 TCP [${kin.tcpName}] / J4 防撞限位 [${kin.jointLimits[3][0]}°, ${kin.jointLimits[3][1]}°]")
     }
 
     private fun loadSavedSettings() {
         val p = getPrefs()
+        connModeIdx = p.getInt("conn_mode", 0)
+        boardIp = p.getString("board_ip", "192.168.1.177") ?: "192.168.1.177"
+        boardPort = p.getInt("board_port", 8888)
+        boardSlaveId = p.getInt("board_id", 1)
         if (!p.contains("tcp_z")) return
         kin.jointLimits[3][0] = p.getFloat("j4_lo", -125f).toDouble()
         kin.jointLimits[3][1] = p.getFloat("j4_hi", 5f).toDouble()

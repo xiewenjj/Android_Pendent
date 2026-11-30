@@ -11,8 +11,8 @@ android {
         applicationId = "com.omnicore.robotpendant"
         minSdk = 24
         targetSdk = 34
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 200
+        versionName = "2.0.0"
     }
 
     buildTypes {
