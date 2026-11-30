@@ -44,6 +44,7 @@ class MainActivity : AppCompatActivity() {
     private var estopActive = false
     private var potMode = false
     private var globalSpeedPct = 60
+    private var cmdSpeedPct = 60
     private var stepSize = 3.0
     private var currentPpLine = 1
 
@@ -113,20 +114,70 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private val defaultDemoProgram = """# ABB OmniCore FlexPendant 安卓示教程序
-# 支持 Wi-Fi/以太网 UDP 与 Modbus TCP 实时控制
+    private val desktopInstructionTemplates: List<Pair<String, String>> = listOf(
+        "MOVJ (4轴 + 自定义速度 80%)" to "MOVJ(25.0, 15.0, -10.0, -5.0, 80)",
+        "MOVL (4轴 + 自定义速度 v30)" to "MOVL(-20.0, 18.0, -15.0, -3.0, v30)",
+        "MOVL_POSE (笛卡尔坐标+俯仰+速度)" to "MOVL_POSE(150.0, 20.0, 130.0, -90.0, 60)",
+        "GRIPPER (夹爪开合 0~100%)" to "GRIPPER(100)",
+        "HOME (逐轴顺序回零, 默认 J4→J1)" to "HOME(60)",
+        "HOME (指定顺序 J1→J4 逐轴回零)" to "HOME(60, order=[1, 2, 3, 4])",
+        "MODBUS_READ_HR (读PLC保持寄存器)" to "vals = MODBUS_READ_HR(0, 1)\nPRINT('PLC_HR0=', vals)",
+        "MODBUS_WRITE_HR (写PLC保持寄存器)" to "MODBUS_WRITE_HR(1, 100)",
+        "MODBUS_WRITE_MULTI_HR (批量写寄存器)" to "MODBUS_WRITE_MULTI_HR(0, [10, 20, 30])",
+        "MODBUS_READ_COIL (读PLC线圈)" to "c = MODBUS_READ_COIL(0)\nPRINT('PLC_Coil0=', c)",
+        "MODBUS_WRITE_COIL (写PLC线圈)" to "MODBUS_WRITE_COIL(0, True)",
+        "WAIT_MODBUS_HR (等待PLC寄存器触发)" to "WAIT_MODBUS_HR(0, 1, timeout_ms=5000)",
+        "WAIT_MODBUS_COIL (等待PLC线圈触发)" to "WAIT_MODBUS_COIL(0, True, timeout_ms=5000)",
+        "R3_READ_HR (读控制板Modbus寄存器)" to "st = R3_READ_HR(6, 2)\nPRINT('R3状态/量程=', st)",
+        "R3_WRITE_COIL (写控制板Coil 2~9输出)" to "R3_WRITE_COIL(7, True)",
+        "SET_TCP (程序内切换工具坐标系偏移)" to "SET_TCP(0.0, 0.0, 65.0, 0, 0, 180)",
+        "pinMode (设置引脚模式)" to "pinMode(7, OUTPUT)",
+        "digitalWrite (数字输出)" to "digitalWrite(7, HIGH)",
+        "digitalRead (读取数字输入)" to "state = digitalRead(2)\nPRINT('D2=', state)",
+        "WAIT_DI (等待传感器信号)" to "WAIT_DI(2, HIGH, timeout_ms=5000)",
+        "analogWrite (PWM 输出)" to "analogWrite(9, 128)",
+        "analogRead (模拟量采样)" to "adc = analogRead(A0)\nPRINT('A0=', adc)",
+        "delay (延时 ms)" to "delay(500)",
+        "servoWriteUs (舵机脉宽)" to "servoWriteUs(4, 1500)",
+        "i2cWrite (Wire 写寄存器)" to "i2cWrite(0x40, 0x00, [0x01])",
+        "i2cRead (Wire 读寄存器)" to "data = i2cRead(0x40, 0x00, 1)\nPRINT('I2C=', data)",
+        "spiTransfer (SPI 收发)" to "rx = spiTransfer(9, [0x01, 0x02])\nPRINT('SPI=', rx)",
+        "pulseIn (脉冲/超声波测距)" to "us = pulseIn(7, HIGH)\nPRINT('us=', us)",
+        "tone (蜂鸣器发声)" to "tone(8, 1000, 200)",
+        "noTone (关闭发声)" to "noTone(8)",
+        "eepromWrite (写掉电存储)" to "eepromWrite(0, 88)",
+        "eepromRead (读掉电存储)" to "v = eepromRead(0)\nPRINT('EEPROM[0]=', v)",
+        "IF 条件分支 (PLC寄存器判断)" to "if MODBUS_READ_HR(0, 1)[0] == 1:\n    MOVJ(25.0, 15.0, -10.0, -5.0, 80)\nelse:\n    HOME(50)",
+        "FOR 循环块 (重复动作)" to "for i in range(3):\n    MODBUS_WRITE_HR(1, i + 1)\n    delay(300)"
+    )
+
+    private val defaultDemoProgram = """# ABB OmniCore 风格示教程序 (支持外置5电位器示教同步 + 逐轴回零 + Modbus RTU/TCP)
+# 拧动 A0~A4 电位器调好姿态后，点击右侧 [+ MOVJ] 即可直接录制当前物理姿态
+
 HOME(80)
 GRIPPER(100)
-hr0 = MODBUS_READ_HR(0, 1)
-PRINT("PLC HR0 =", hr0)
+
+# 1. 读取当前配置 PLC 的保持寄存器 HR0 与线圈 Coil0
+hr_vals = MODBUS_READ_HR(0, 2)
+coil0 = MODBUS_READ_COIL(0)
+PRINT("PLC HR0~1:", hr_vals, "Coil0:", coil0)
+
+# 2. 快速关节移动 (J1~J4, 自定义速度 85%)
 MOVJ(25.0, 15.0, -10.0, -5.0, 85)
 GRIPPER(15)
 delay(250)
+
+# 3. 慢速精密直线插补 (J1~J4, 自定义速度 v30)
 MOVL(-20.0, 18.0, -15.0, -3.0, v30)
 delay(250)
 GRIPPER(90)
+
+# 4. 动作完成后写入 PLC 保持寄存器 HR2 = 1 与线圈 Coil1 = True
 MODBUS_WRITE_HR(2, 1)
 MODBUS_WRITE_COIL(1, True)
+tone(8, 1000, 150)
+
+# 5. 中速逐轴顺序回零 (J4→J3→J2→J1)
 HOME(v60)"""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -194,7 +245,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.2 已就绪（已修复Modbus TCP整帧发送 + 热点/以太网识别）")
+        appendLog("✅ ABB OmniCore Android v2.4 已就绪（全套指令语法与桌面端 v16.2 100% 对齐）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -746,13 +797,16 @@ HOME(v60)"""
         page1.addView(codeCard)
         page1.addView(hSpace(6))
 
-        // Right: Vertical Execution & Quick-Insert Sidebar
-        val codeSide = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        // Right: Scrollable Vertical Execution & Quick-Insert Sidebar
+        val codeSideScroll = ScrollView(this).apply {
             background = pillDrawable("#FFFFFF", "#CBD5E1", 10)
-            setPadding(dp(8), dp(8), dp(8), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.30f)
         }
+        val codeSide = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+        }
+        codeSideScroll.addView(codeSide)
         lblPpBadge = TextView(this).apply {
             text = "PP 指针: 第 1 行"
             textSize = 12f
@@ -768,6 +822,7 @@ HOME(v60)"""
         // Play & Pause Row
         val runRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         runRow.addView(makeActionPill("▶ 运行", "#059669", "#FFFFFF") {
+            syncPlcConfigFromUi(saveToPrefs = true)
             if (runner.isRunning() && runner.isPaused) {
                 runner.isPaused = false
                 appendLog("▶ 继续运行程序")
@@ -783,48 +838,112 @@ HOME(v60)"""
         codeSide.addView(runRow)
         codeSide.addView(vSpace(5))
 
-        // Step & Stop Row
+        // Step, Loop & Stop Row (matching Desktop controls)
         val stepStopRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         stepStopRow.addView(makeActionPill("⏭ 单步", "#DBEAFE", "#1E40AF") {
-            runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = true)
-        }, LinearLayout.LayoutParams(0, dp(36), 1f))
-        stepStopRow.addView(hSpace(5))
+            syncPlcConfigFromUi(saveToPrefs = true)
+            runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = true, loop = false)
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        stepStopRow.addView(hSpace(4))
+        stepStopRow.addView(makeActionPill("🔁 循环", "#E0E7FF", "#3730A3") {
+            syncPlcConfigFromUi(saveToPrefs = true)
+            runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = false, loop = true)
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        stepStopRow.addView(hSpace(4))
         stepStopRow.addView(makeActionPill("⏹ 停止", "#DC2626", "#FFFFFF") {
             runner.stop()
-        }, LinearLayout.LayoutParams(0, dp(36), 1f))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
         codeSide.addView(stepStopRow)
         codeSide.addView(vSpace(5))
 
-        codeSide.addView(makeActionPill("PP 归位至第 1 行", "#F1F5F9", "#334155") {
+        // PP to Main & PP to Cursor (matching Desktop!)
+        val ppRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        ppRow.addView(makeActionPill("PP→Main", "#F1F5F9", "#334155") {
             if (!runner.isRunning()) {
                 currentPpLine = 1
                 lblPpBadge.text = "PP 指针: 第 1 行"
                 refreshCodeGutter()
             }
-        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(32)))
-        codeSide.addView(vSpace(8))
+        }, LinearLayout.LayoutParams(0, dp(30), 1f))
+        ppRow.addView(hSpace(4))
+        ppRow.addView(makeActionPill("PP→光标", "#F1F5F9", "#334155") {
+            if (!runner.isRunning()) {
+                val sel = edProgram.selectionStart.coerceAtLeast(0)
+                val txt = edProgram.text.toString()
+                val lineIdx = txt.substring(0, sel.coerceAtMost(txt.length)).count { it == '\n' } + 1
+                currentPpLine = lineIdx
+                lblPpBadge.text = "PP 指针: 第 $lineIdx 行"
+                refreshCodeGutter()
+            }
+        }, LinearLayout.LayoutParams(0, dp(30), 1f))
+        codeSide.addView(ppRow)
+        codeSide.addView(vSpace(6))
 
-        // Quick-insert 2x2 Grid
+        // Command Speed Selector (for inserted MOVJ / MOVL / MOVL_POSE)
+        val cmdSpdRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        cmdSpdRow.addView(TextView(this).apply {
+            text = "指令速度:"
+            textSize = 10.5f
+            setTextColor(Color.parseColor("#475569"))
+        })
+        val spCmdSpd = Spinner(this).apply {
+            val opts = listOf("20%", "40%", "60%", "80%", "100%")
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, opts)
+            setSelection(2)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    cmdSpeedPct = listOf(20, 40, 60, 80, 100)[pos]
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        cmdSpdRow.addView(spCmdSpd)
+        codeSide.addView(cmdSpdRow)
+        codeSide.addView(vSpace(4))
+
+        // Quick-insert Motion & Tool Buttons (matching Desktop toolbar!)
         val insRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         insRow1.addView(makeActionPill("+ MOVJ", "#EFF6FF", "#1D4ED8") {
-            appendProgramLine("MOVJ(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, 60)")
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        insRow1.addView(hSpace(5))
+            insertProgramLineAtCursor("MOVJ(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, $cmdSpeedPct)")
+        }, LinearLayout.LayoutParams(0, dp(32), 1f))
+        insRow1.addView(hSpace(4))
         insRow1.addView(makeActionPill("+ MOVL", "#EFF6FF", "#1D4ED8") {
-            appendProgramLine("MOVL(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, v40)")
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+            insertProgramLineAtCursor("MOVL(${"%.1f".format(qCurr[0])}, ${"%.1f".format(qCurr[1])}, ${"%.1f".format(qCurr[2])}, ${"%.1f".format(qCurr[3])}, $cmdSpeedPct)")
+        }, LinearLayout.LayoutParams(0, dp(32), 1f))
         codeSide.addView(insRow1)
-        codeSide.addView(vSpace(5))
+        codeSide.addView(vSpace(4))
 
         val insRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        insRow2.addView(makeActionPill("+ MOVL_POSE", "#EFF6FF", "#1D4ED8") {
+            val pv = kin.poseVector(qCurr)
+            insertProgramLineAtCursor("MOVL_POSE(${"%.1f".format(pv[0])}, ${"%.1f".format(pv[1])}, ${"%.1f".format(pv[2])}, ${"%.1f".format(pv[3])}, $cmdSpeedPct)")
+        }, LinearLayout.LayoutParams(0, dp(32), 1.3f))
+        insRow2.addView(hSpace(4))
         insRow2.addView(makeActionPill("+ 夹爪", "#F0FDF4", "#15803D") {
-            appendProgramLine("GRIPPER($gripperPct)")
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        insRow2.addView(hSpace(5))
-        insRow2.addView(makeActionPill("+ HOME", "#F0FDF4", "#15803D") {
-            appendProgramLine("HOME(v60)")
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+            insertProgramLineAtCursor("GRIPPER($gripperPct)")
+        }, LinearLayout.LayoutParams(0, dp(32), 0.9f))
         codeSide.addView(insRow2)
+        codeSide.addView(vSpace(4))
+
+        val insRow3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        insRow3.addView(makeActionPill("+ HOME", "#F0FDF4", "#15803D") {
+            insertProgramLineAtCursor("HOME($cmdSpeedPct)")
+        }, LinearLayout.LayoutParams(0, dp(32), 0.9f))
+        insRow3.addView(hSpace(4))
+        insRow3.addView(makeActionPill("+ 等线圈", "#FEF3C7", "#92400E") {
+            insertProgramLineAtCursor("WAIT_MODBUS_COIL(0, True, timeout_ms=5000)")
+        }, LinearLayout.LayoutParams(0, dp(32), 1.1f))
+        codeSide.addView(insRow3)
+        codeSide.addView(vSpace(5))
+
+        // Full 34-Template Desktop Instruction Picker!
+        codeSide.addView(makeActionPill("📚 全部 34 条指令模板 (桌面同步)", "#0066CC", "#FFFFFF") {
+            showInstructionTemplatePicker()
+        }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(36)))
         codeSide.addView(vSpace(5))
 
         codeSide.addView(makeActionPill("恢复示例程序", "#F8FAFC", "#64748B") {
@@ -834,7 +953,7 @@ HOME(v60)"""
             refreshCodeGutter()
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
 
-        page1.addView(codeSide)
+        page1.addView(codeSideScroll)
         pageFlipper.addView(page1)
 
         // =========================================================================
@@ -1496,10 +1615,21 @@ HOME(v60)"""
 
     private fun extractWaypointsXyz(): List<DoubleArray> {
         val list = ArrayList<DoubleArray>()
-        val reJ = Regex("""MOV[JL]\s*\(\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)""")
-        for (line in edProgram.text.toString().lines()) {
-            val m = reJ.find(line) ?: continue
-            val q = DoubleArray(4) { i -> m.groupValues[i + 1].toDoubleOrNull() ?: 0.0 }
+        val reP = Regex("""MOVL_POSE\s*\(\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)""")
+        val reJ = Regex("""MOV[JL]\s*\(\s*\[?\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)\s*,\s*([-+0-9.]+)""")
+        for (raw in edProgram.text.toString().lines()) {
+            val s = raw.trim()
+            if (s.isEmpty() || s.startsWith("#")) continue
+            val mp = reP.find(s)
+            if (mp != null) {
+                val x = mp.groupValues[1].toDoubleOrNull() ?: continue
+                val y = mp.groupValues[2].toDoubleOrNull() ?: continue
+                val z = mp.groupValues[3].toDoubleOrNull() ?: continue
+                list.add(doubleArrayOf(x, y, z))
+                continue
+            }
+            val mj = reJ.find(s) ?: continue
+            val q = DoubleArray(4) { i -> mj.groupValues[i + 1].toDoubleOrNull() ?: 0.0 }
             val pv = kin.poseVector(q)
             list.add(doubleArrayOf(pv[0], pv[1], pv[2]))
         }
@@ -1524,10 +1654,36 @@ HOME(v60)"""
         tvLineGutter.text = sb.toString()
     }
 
-    private fun appendProgramLine(stmt: String) {
-        val cur = edProgram.text.toString().trimEnd()
-        edProgram.setText(if (cur.isEmpty()) stmt else "$cur\n$stmt")
+    private fun insertProgramLineAtCursor(stmt: String) {
+        val editable = edProgram.text
+        val curText = editable.toString()
+        val sel = edProgram.selectionEnd.coerceIn(0, curText.length)
+        val lineEnd = curText.indexOf('\n', sel).let { if (it < 0) curText.length else it }
+        val lineStart = curText.lastIndexOf('\n', (sel - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+        val currentLineText = curText.substring(lineStart, lineEnd)
+        if (currentLineText.isBlank()) {
+            editable.insert(lineEnd, stmt)
+            edProgram.setSelection((lineEnd + stmt.length).coerceAtMost(editable.length))
+        } else {
+            val ins = "\n$stmt"
+            editable.insert(lineEnd, ins)
+            edProgram.setSelection((lineEnd + ins.length).coerceAtMost(editable.length))
+        }
         refreshCodeGutter()
+        updateAllDisplays()
+    }
+
+    private fun showInstructionTemplatePicker() {
+        val titles = desktopInstructionTemplates.map { it.first }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("📚 选择插入指令（与桌面端 34 条完全一致）")
+            .setItems(titles) { _, which ->
+                val (_, snippet) = desktopInstructionTemplates[which]
+                insertProgramLineAtCursor(snippet)
+                appendLog("📝 已插入指令模板: ${desktopInstructionTemplates[which].first}")
+            }
+            .setNegativeButton("取消", null)
+            .show()
     }
 
     private fun makeActionPill(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {

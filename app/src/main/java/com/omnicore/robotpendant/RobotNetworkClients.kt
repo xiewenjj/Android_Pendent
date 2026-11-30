@@ -479,11 +479,116 @@ class RobotBoardClient(
         return sendBinaryAndWait(0x02, ByteArray(0), waitReply = true).first
     }
 
+    fun pinMode(pin: Int, mode: Int): Boolean {
+        if (transport == Transport.MODBUS_TCP) return true
+        return sendBinaryAndWait(0x10, byteArrayOf((pin and 0xFF).toByte(), (mode and 0xFF).toByte()), waitReply = true).first
+    }
+
     fun digitalWrite(pin: Int, value: Int): Boolean {
         if (transport == Transport.MODBUS_TCP) {
             return if (pin in 2..9) mbWriteCoil(pin, value != 0) else false
         }
         return sendBinaryAndWait(0x11, byteArrayOf((pin and 0xFF).toByte(), if (value != 0) 1 else 0), waitReply = true).first
+    }
+
+    fun digitalRead(pin: Int): Int {
+        if (transport == Transport.MODBUS_TCP) {
+            return if (pin in 2..9) mbReadCoil(pin) else 0
+        }
+        val (ok, data) = sendBinaryAndWait(0x12, byteArrayOf((pin and 0xFF).toByte()), waitReply = true)
+        return if (ok && data.size >= 2) (data[1].toInt() and 0xFF) else 0
+    }
+
+    fun analogWrite(pin: Int, duty: Int): Boolean {
+        val d = duty.coerceIn(0, 255)
+        return sendBinaryAndWait(0x13, byteArrayOf((pin and 0xFF).toByte(), d.toByte()), waitReply = true).first
+    }
+
+    fun analogRead(pin: Int): Int {
+        if (transport == Transport.MODBUS_TCP) {
+            if (pin in 14..18) {
+                val vals = mbReadHr(10 + (pin - 14), 1)
+                return vals.firstOrNull() ?: 0
+            }
+            return 0
+        }
+        val (ok, data) = sendBinaryAndWait(0x14, byteArrayOf((pin and 0xFF).toByte()), waitReply = true)
+        return if (ok && data.size >= 3) {
+            (data[1].toInt() and 0xFF) or ((data[2].toInt() and 0xFF) shl 8)
+        } else 0
+    }
+
+    fun pulseIn(pin: Int, state: Int, timeoutUs: Int = 30000): Long {
+        val t10 = (timeoutUs / 10).coerceIn(0, 65535)
+        val pay = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .put((pin and 0xFF).toByte())
+            .put(if (state != 0) 1 else 0)
+            .putShort(t10.toShort())
+            .array()
+        val (ok, data) = sendBinaryAndWait(0x15, pay, waitReply = true)
+        if (!ok || data.size < 4) return 0L
+        return ByteBuffer.wrap(data, 0, 4).order(ByteOrder.LITTLE_ENDIAN).int.toLong() and 0xFFFFFFFFL
+    }
+
+    fun servoWriteUs(channel: Int, us: Int): Boolean {
+        val clamped = us.coerceIn(500, 2500)
+        val pay = ByteBuffer.allocate(3).order(ByteOrder.LITTLE_ENDIAN)
+            .put((channel and 0xFF).toByte())
+            .putShort(clamped.toShort())
+            .array()
+        return sendBinaryAndWait(0x20, pay, waitReply = true).first
+    }
+
+    fun i2cWrite(addr: Int, reg: Int, dataBytes: ByteArray): Int {
+        val pay = ByteArray(2 + dataBytes.size)
+        pay[0] = (addr and 0xFF).toByte()
+        pay[1] = (reg and 0xFF).toByte()
+        System.arraycopy(dataBytes, 0, pay, 2, dataBytes.size)
+        val (ok, data) = sendBinaryAndWait(0x30, pay, waitReply = true)
+        return if (ok && data.isNotEmpty()) (data[0].toInt() and 0xFF) else -1
+    }
+
+    fun i2cRead(addr: Int, reg: Int, length: Int = 1): List<Int> {
+        val pay = byteArrayOf((addr and 0xFF).toByte(), (reg and 0xFF).toByte(), (length and 0xFF).toByte())
+        val (ok, data) = sendBinaryAndWait(0x31, pay, waitReply = true)
+        return if (ok) data.map { it.toInt() and 0xFF } else emptyList()
+    }
+
+    fun spiTransfer(csPin: Int, txBytes: ByteArray): List<Int> {
+        val pay = ByteArray(1 + txBytes.size)
+        pay[0] = (csPin and 0xFF).toByte()
+        System.arraycopy(txBytes, 0, pay, 1, txBytes.size)
+        val (ok, data) = sendBinaryAndWait(0x40, pay, waitReply = true)
+        return if (ok) data.map { it.toInt() and 0xFF } else emptyList()
+    }
+
+    fun tone(pin: Int, freq: Int, durationMs: Int = 0): Boolean {
+        val pay = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+            .put((pin and 0xFF).toByte())
+            .putShort((freq and 0xFFFF).toShort())
+            .putShort((durationMs and 0xFFFF).toShort())
+            .array()
+        return sendBinaryAndWait(0x50, pay, waitReply = true).first
+    }
+
+    fun noTone(pin: Int): Boolean = tone(pin, 0, 0)
+
+    fun eepromWrite(addr: Int, value: Int): Boolean {
+        val pay = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
+            .put(1)
+            .putShort((addr and 0xFFFF).toShort())
+            .put((value and 0xFF).toByte())
+            .array()
+        return sendBinaryAndWait(0x60, pay, waitReply = true).first
+    }
+
+    fun eepromRead(addr: Int): Int {
+        val pay = ByteBuffer.allocate(3).order(ByteOrder.LITTLE_ENDIAN)
+            .put(0)
+            .putShort((addr and 0xFFFF).toShort())
+            .array()
+        val (ok, data) = sendBinaryAndWait(0x60, pay, waitReply = true)
+        return if (ok && data.isNotEmpty()) (data[0].toInt() and 0xFF) else 0
     }
 
     fun w5500ModbusRelay(ipStr: String, port: Int, unit: Int, func: Int, reg: Int, valOrCnt: Int): Pair<Boolean, ByteArray> {
@@ -654,8 +759,15 @@ class PlcModbusClient(
         }
     }
 
-    private fun exchange(func: Int, reg: Int, valOrCnt: Int, unitOverride: Int? = null): Triple<Boolean, ByteArray, Boolean> {
+    private fun exchange(
+        func: Int,
+        reg: Int,
+        valOrCnt: Int,
+        unitOverride: Int? = null,
+        ipOverride: String? = null
+    ): Triple<Boolean, ByteArray, Boolean> {
         val unit = unitOverride ?: slaveId
+        val targetIp = ipOverride?.trim()?.takeIf { it.isNotEmpty() } ?: tcpIp.trim()
         val pdu = ByteBuffer.allocate(5).order(ByteOrder.BIG_ENDIAN)
             .put((func and 0xFF).toByte())
             .putShort((reg and 0xFFFF).toShort())
@@ -668,11 +780,14 @@ class PlcModbusClient(
         lastRawRxHex = ""
 
         return if (mode == Mode.DIRECT_TCP) {
-            if (tcpIp.isBlank()) {
+            if (targetIp.isBlank()) {
                 lastRouteInfo = "离线仿真模式 (IP为空)"
                 return Triple(true, ByteArray(20), true)
             }
-            val res = directExchange(tcpIp, tcpPort, unit, pdu)
+            if (!ipOverride.isNullOrBlank() && targetIp != tcpIp.trim()) {
+                close()
+            }
+            val res = directExchange(targetIp, tcpPort, unit, pdu)
             if (!res.ok) Triple(false, ByteArray(0), false)
             else Triple(true, if (func == 0x01 || func == 0x03) res.respPdu.copyOfRange(2, res.respPdu.size) else byteArrayOf(1), false)
         } else {
@@ -686,10 +801,10 @@ class PlcModbusClient(
                 return Triple(false, ByteArray(0), false)
             }
             val t0 = System.currentTimeMillis()
-            val (ok, data) = board.w5500ModbusRelay(tcpIp, tcpPort, unit, func, reg, valOrCnt)
+            val (ok, data) = board.w5500ModbusRelay(targetIp, tcpPort, unit, func, reg, valOrCnt)
             lastLatencyMs = System.currentTimeMillis() - t0
             if (!ok) {
-                lastErrorDetail = "R3/ESP32 控制板代读写 PLC ($tcpIp:$tcpPort, ID=$unit) 失败或超时，请检查 W5500 网线及 PLC 502 端口。"
+                lastErrorDetail = "R3/ESP32 控制板代读写 PLC ($targetIp:$tcpPort, ID=$unit) 失败或超时，请检查 W5500 网线及 PLC 502 端口。"
             }
             Triple(ok, data, false)
         }
@@ -709,28 +824,28 @@ class PlcModbusClient(
         return sb.toString()
     }
 
-    fun readHolding(addr: Int, count: Int = 1, unitOverride: Int? = null): Pair<List<Int>, Boolean> {
+    fun readHolding(addr: Int, count: Int = 1, unitOverride: Int? = null, ipOverride: String? = null): Pair<List<Int>, Boolean> {
         val cnt = count.coerceIn(1, 10)
-        val (ok, raw, isSim) = exchange(0x03, addr, cnt, unitOverride)
+        val (ok, raw, isSim) = exchange(0x03, addr, cnt, unitOverride, ipOverride)
         if (isSim) return Pair(List(cnt) { 0 }, true)
         if (!ok || raw.size < cnt * 2) return Pair(emptyList(), false)
         return Pair(List(cnt) { i -> ((raw[i * 2].toInt() and 0xFF) shl 8) or (raw[i * 2 + 1].toInt() and 0xFF) }, false)
     }
 
-    fun writeHolding(addr: Int, value: Int, unitOverride: Int? = null): Pair<Boolean, Boolean> {
-        val (ok, _, isSim) = exchange(0x06, addr, value and 0xFFFF, unitOverride)
+    fun writeHolding(addr: Int, value: Int, unitOverride: Int? = null, ipOverride: String? = null): Pair<Boolean, Boolean> {
+        val (ok, _, isSim) = exchange(0x06, addr, value and 0xFFFF, unitOverride, ipOverride)
         return Pair(ok, isSim)
     }
 
-    fun readCoil(addr: Int, unitOverride: Int? = null): Pair<Int, Boolean> {
-        val (ok, raw, isSim) = exchange(0x01, addr, 1, unitOverride)
+    fun readCoil(addr: Int, unitOverride: Int? = null, ipOverride: String? = null): Pair<Int, Boolean> {
+        val (ok, raw, isSim) = exchange(0x01, addr, 1, unitOverride, ipOverride)
         if (isSim) return Pair(0, true)
         if (!ok || raw.isEmpty()) return Pair(-1, false)
         return Pair(raw[0].toInt() and 0x01, false)
     }
 
-    fun writeCoil(addr: Int, state: Boolean, unitOverride: Int? = null): Pair<Boolean, Boolean> {
-        val (ok, _, isSim) = exchange(0x05, addr, if (state) 0xFF00 else 0x0000, unitOverride)
+    fun writeCoil(addr: Int, state: Boolean, unitOverride: Int? = null, ipOverride: String? = null): Pair<Boolean, Boolean> {
+        val (ok, _, isSim) = exchange(0x05, addr, if (state) 0xFF00 else 0x0000, unitOverride, ipOverride)
         return Pair(ok, isSim)
     }
 }
