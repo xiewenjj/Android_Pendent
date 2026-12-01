@@ -245,7 +245,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.4 已就绪（全套指令语法与桌面端 v16.2 100% 对齐）")
+        appendLog("✅ ABB OmniCore Android v2.5 已就绪（J3小臂防撞大臂保护 + 全轴软限位可调）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1781,11 +1781,17 @@ HOME(v60)"""
             .putFloat("tcp_ry", kin.tcpRpyDeg[1].toFloat())
             .putFloat("tcp_rz", kin.tcpRpyDeg[2].toFloat())
             .putFloat("j4_zero", kin.zeroPoseDeg[3].toFloat())
+            .putFloat("j1_lo", kin.jointLimits[0][0].toFloat())
+            .putFloat("j1_hi", kin.jointLimits[0][1].toFloat())
+            .putFloat("j2_lo", kin.jointLimits[1][0].toFloat())
+            .putFloat("j2_hi", kin.jointLimits[1][1].toFloat())
+            .putFloat("j3_lo", kin.jointLimits[2][0].toFloat())
+            .putFloat("j3_hi", kin.jointLimits[2][1].toFloat())
             .putFloat("j4_lo", kin.jointLimits[3][0].toFloat())
             .putFloat("j4_hi", kin.jointLimits[3][1].toFloat())
             .apply()
         refreshConnectionStatusUi()
-        appendLog("💾 已保存网络与 TCP [${kin.tcpName}] / J4 防撞限位 [${kin.jointLimits[3][0]}°, ${kin.jointLimits[3][1]}°]")
+        appendLog("💾 已保存 TCP [${kin.tcpName}] / J3限位[${kin.jointLimits[2][0]}°,${kin.jointLimits[2][1]}°] / J4限位[${kin.jointLimits[3][0]}°,${kin.jointLimits[3][1]}°]")
     }
 
     private fun loadSavedSettings() {
@@ -1802,6 +1808,12 @@ HOME(v60)"""
         plc.applyConfig(savedPlcMode, savedPlcIp, savedPlcPort, savedPlcId, savedBindLan)
         board.forceBindLan = savedBindLan
         if (!p.contains("tcp_z")) return
+        kin.jointLimits[0][0] = p.getFloat("j1_lo", -125f).toDouble()
+        kin.jointLimits[0][1] = p.getFloat("j1_hi", 125f).toDouble()
+        kin.jointLimits[1][0] = p.getFloat("j2_lo", -85f).toDouble()
+        kin.jointLimits[1][1] = p.getFloat("j2_hi", 85f).toDouble()
+        kin.jointLimits[2][0] = p.getFloat("j3_lo", -110f).toDouble()
+        kin.jointLimits[2][1] = p.getFloat("j3_hi", 30f).toDouble()
         kin.jointLimits[3][0] = p.getFloat("j4_lo", -125f).toDouble()
         kin.jointLimits[3][1] = p.getFloat("j4_hi", 5f).toDouble()
         kin.setTcp(

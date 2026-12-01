@@ -43,8 +43,8 @@ class TcpCalibrationDialog(
         scroll.addView(root)
 
         val tip = TextView(context).apply {
-            text = "• 修改 TCP 偏置 / 三轴模板 / J4 零位 / 防撞软限位后点击【保存并应用】立即生效。\n" +
-                   "• 四点法标定：用实物夹爪尖端从 4 个不同俯仰角触碰桌面同一固定尖点并记录 P1~P4。"
+            text = "• 修改 TCP 偏置 / 三轴模板 / J4 零位 / J1~J4 防撞软限位后点击【保存并应用】立即生效。\n" +
+                   "• 默认已锁定 J3≤+30°（防小臂撞大臂）与 J4≤+5°（防腕部撞小臂），可按实物实测微调。"
             textSize = 11.5f
             setTextColor(Color.parseColor("#1E3A5F"))
             background = cardBg("#EFF6FF", "#BFDBFE", 8)
@@ -52,7 +52,9 @@ class TcpCalibrationDialog(
         }
         root.addView(tip)
 
-        // Card 1: TCP Offset, Orientation Preset & J4 Zero/Limits
+        val numDecSigned = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+
+        // Card 1: TCP Offset, Orientation Preset & J4 Zero
         val card1 = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#FFFFFF", "#E2E8F0", 10)
@@ -81,7 +83,6 @@ class TcpCalibrationDialog(
         card1.addView(row1)
 
         val rowXyz = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val numDecSigned = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
         val edTx = makeEditText("%.2f".format(kin.tcpXyz[0]), numDecSigned)
         val edTy = makeEditText("%.2f".format(kin.tcpXyz[1]), numDecSigned)
         val edTz = makeEditText("%.2f".format(kin.tcpXyz[2]), numDecSigned)
@@ -118,49 +119,77 @@ class TcpCalibrationDialog(
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        val rowJ4 = LinearLayout(context).apply {
+        val edJ4Zero = makeEditText("%.1f".format(kin.zeroPoseDeg[3]), numDecSigned)
+        val limLoEds = Array(4) { i -> makeEditText("%.1f".format(kin.jointLimits[i][0]), numDecSigned) }
+        val limHiEds = Array(4) { i -> makeEditText("%.1f".format(kin.jointLimits[i][1]), numDecSigned) }
+
+        val rowJ4Zero = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val edJ4Zero = makeEditText("%.1f".format(kin.zeroPoseDeg[3]), numDecSigned)
-        val edJ4Lo = makeEditText("%.1f".format(kin.jointLimits[3][0]), numDecSigned)
-        val edJ4Hi = makeEditText("%.1f".format(kin.jointLimits[3][1]), numDecSigned)
-        rowJ4.addView(makeLabeledField("J4零位(°)", edJ4Zero, 1f))
-        rowJ4.addView(makeLabeledField("J4下限(°)", edJ4Lo, 1f))
-        rowJ4.addView(makeLabeledField("J4上限(°)", edJ4Hi, 1f))
-        card1.addView(rowJ4)
-
-        val rowJ4Btns = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
-            }
-        }
-        rowJ4Btns.addView(makePillBtn("0°顺直+防撞", "#E2E8F0", "#0F172A") {
+        rowJ4Zero.addView(makeLabeledField("J4 零位角 (°)", edJ4Zero, 1.0f))
+        rowJ4Zero.addView(makePillBtn("设为 0° (顺直+防撞)", "#E2E8F0", "#0F172A") {
             edJ4Zero.setText("0.0")
             val (lo, hi) = RobotKinematics.computeSafeJ4Limits(0.0, 95.0)
-            edJ4Lo.setText("%.1f".format(lo))
-            edJ4Hi.setText("%.1f".format(hi))
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        rowJ4Btns.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), dp(1)) })
-        rowJ4Btns.addView(makePillBtn("90°朝下+防撞", "#E2E8F0", "#0F172A") {
+            limLoEds[3].setText("%.1f".format(lo))
+            limHiEds[3].setText("%.1f".format(hi))
+        }, LinearLayout.LayoutParams(0, dp(34), 1.1f).apply { leftMargin = dp(4) })
+        rowJ4Zero.addView(makePillBtn("设为 90° (朝下+防撞)", "#E2E8F0", "#0F172A") {
             edJ4Zero.setText("90.0")
             val (lo, hi) = RobotKinematics.computeSafeJ4Limits(90.0, 95.0)
-            edJ4Lo.setText("%.1f".format(lo))
-            edJ4Hi.setText("%.1f".format(hi))
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        rowJ4Btns.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), dp(1)) })
-        rowJ4Btns.addView(makePillBtn("当前设下限", "#FEF3C7", "#92400E") {
-            edJ4Lo.setText("%.1f".format(getCurrentQ()[3]))
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        rowJ4Btns.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), dp(1)) })
-        rowJ4Btns.addView(makePillBtn("当前设上限", "#FEF3C7", "#92400E") {
-            edJ4Hi.setText("%.1f".format(getCurrentQ()[3]))
-        }, LinearLayout.LayoutParams(0, dp(34), 1f))
-        card1.addView(rowJ4Btns)
+            limLoEds[3].setText("%.1f".format(lo))
+            limHiEds[3].setText("%.1f".format(hi))
+        }, LinearLayout.LayoutParams(0, dp(34), 1.1f).apply { leftMargin = dp(4) })
+        card1.addView(rowJ4Zero)
         root.addView(card1)
 
-        // Card 2: 4-Point TCP Auto-Calibration
+        // Card 2: J1~J4 Full Joint Soft-Limit Anti-Collision Panel
+        val cardLim = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBg("#FFFFFF", "#E2E8F0", 10)
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        }
+        cardLim.addView(sectionHeader("2. J1~J4 全轴防撞软限位（防小臂撞大臂 / 防腕部撞小臂）"))
+
+        val axisLabels = listOf("J1 底座", "J2 大臂", "J3 小臂", "J4 腕俯仰")
+        for (pairRow in 0..1) {
+            val r = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+            for (col in 0..1) {
+                val ax = pairRow * 2 + col
+                r.addView(makeLabeledField("${axisLabels[ax]} 下限(°)", limLoEds[ax], 1f))
+                r.addView(makeLabeledField("${axisLabels[ax]} 上限(°)", limHiEds[ax], 1f))
+            }
+            cardLim.addView(r)
+        }
+
+        val capRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        }
+        capRow.addView(makePillBtn("当前J3设上限", "#FEF3C7", "#92400E") {
+            limHiEds[2].setText("%.1f".format(getCurrentQ()[2]))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        capRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(5), dp(1)) })
+        capRow.addView(makePillBtn("当前J3设下限", "#FEF3C7", "#92400E") {
+            limLoEds[2].setText("%.1f".format(getCurrentQ()[2]))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        capRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(5), dp(1)) })
+        capRow.addView(makePillBtn("当前J4设上限", "#FFEDD5", "#9A3412") {
+            limHiEds[3].setText("%.1f".format(getCurrentQ()[3]))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        capRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(5), dp(1)) })
+        capRow.addView(makePillBtn("当前J4设下限", "#FFEDD5", "#9A3412") {
+            limLoEds[3].setText("%.1f".format(getCurrentQ()[3]))
+        }, LinearLayout.LayoutParams(0, dp(34), 1f))
+        cardLim.addView(capRow)
+        root.addView(cardLim)
+
+        // Card 3: 4-Point TCP Auto-Calibration
         val card2 = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg("#FFFFFF", "#E2E8F0", 10)
@@ -169,7 +198,7 @@ class TcpCalibrationDialog(
                 topMargin = dp(8)
             }
         }
-        card2.addView(sectionHeader("2. 四点法自动标定 TCP（4 种俯仰角度触碰同一固定尖点）"))
+        card2.addView(sectionHeader("3. 四点法自动标定 TCP（4 种俯仰角度触碰同一固定尖点）"))
 
         val ptLabels = Array(4) {
             TextView(context).apply {
@@ -252,7 +281,7 @@ class TcpCalibrationDialog(
         root.addView(card2)
 
         AlertDialog.Builder(context)
-            .setTitle("🎯 工具坐标系 (TCP) 与防撞限位标定")
+            .setTitle("🎯 工具坐标系 (TCP) 与全轴防撞软限位标定")
             .setView(scroll)
             .setPositiveButton("💾 保存并应用") { _, _ ->
                 val tx = edTx.text.toString().toDoubleOrNull() ?: 0.0
@@ -262,19 +291,23 @@ class TcpCalibrationDialog(
                 val ry = edRy.text.toString().toDoubleOrNull() ?: 0.0
                 val rz = edRz.text.toString().toDoubleOrNull() ?: 180.0
                 val j4z = edJ4Zero.text.toString().toDoubleOrNull() ?: 90.0
-                val lo4 = edJ4Lo.text.toString().toDoubleOrNull() ?: -125.0
-                val hi4 = edJ4Hi.text.toString().toDoubleOrNull() ?: 5.0
-                if (lo4 < hi4) {
-                    kin.jointLimits[3][0] = lo4
-                    kin.jointLimits[3][1] = hi4
+                for (i in 0..3) {
+                    val lo = limLoEds[i].text.toString().toDoubleOrNull() ?: kin.jointLimits[i][0]
+                    val hi = limHiEds[i].text.toString().toDoubleOrNull() ?: kin.jointLimits[i][1]
+                    if (lo < hi) {
+                        kin.jointLimits[i][0] = lo
+                        kin.jointLimits[i][1] = hi
+                    }
                 }
                 kin.setTcp(doubleArrayOf(tx, ty, tz), doubleArrayOf(rx, ry, rz), j4z, edName.text.toString())
                 onLiveUpdated()
                 onSaveRequested()
             }
-            .setNeutralButton("恢复默认") { _, _ ->
-                kin.jointLimits[3][0] = -125.0
-                kin.jointLimits[3][1] = 5.0
+            .setNeutralButton("恢复默认防撞限位") { _, _ ->
+                kin.jointLimits[0][0] = -125.0; kin.jointLimits[0][1] = 125.0
+                kin.jointLimits[1][0] = -85.0;  kin.jointLimits[1][1] = 85.0
+                kin.jointLimits[2][0] = -110.0; kin.jointLimits[2][1] = 30.0
+                kin.jointLimits[3][0] = -125.0; kin.jointLimits[3][1] = 5.0
                 kin.setTcp(doubleArrayOf(0.0, 0.0, 65.0), doubleArrayOf(0.0, 0.0, 180.0), 90.0, "tool_gripper")
                 onLiveUpdated()
                 onSaveRequested()
@@ -286,12 +319,12 @@ class TcpCalibrationDialog(
     private fun makePillBtn(label: String, bgHex: String, fgHex: String, onClick: () -> Unit): TextView {
         return TextView(context).apply {
             text = label
-            textSize = 11.5f
+            textSize = 11f
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor(fgHex))
             background = cardBg(bgHex, bgHex, 8)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             setOnClickListener { onClick() }
         }
     }

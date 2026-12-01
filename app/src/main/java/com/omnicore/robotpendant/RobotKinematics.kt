@@ -25,11 +25,13 @@ class RobotKinematics {
     val jointDirs = doubleArrayOf(1.0, 1.0, 1.0, 1.0)
     val zeroPoseDeg = doubleArrayOf(0.0, 15.0, 75.0, 90.0)
 
-    // 默认 J4 软限位 [-125°, +5°]：在 J4 零位 90° 时限制相对小臂弯曲不超过 95°，防止撞击小臂
+    // 防撞软限位默认值：
+    // - J3 零位 75°，上限 +30° 对应相对大臂最大折角 105°，避免小臂穿模/碰撞大臂
+    // - J4 零位 90°，上限 +5° 对应相对小臂最大折角 95°，避免夹爪撞击小臂
     val jointLimits = arrayOf(
         doubleArrayOf(-125.0, 125.0),
         doubleArrayOf(-85.0, 85.0),
-        doubleArrayOf(-110.0, 110.0),
+        doubleArrayOf(-110.0, 30.0),
         doubleArrayOf(-125.0, 5.0)
     )
 
