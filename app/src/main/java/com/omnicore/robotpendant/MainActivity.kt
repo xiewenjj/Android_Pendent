@@ -1755,7 +1755,7 @@ HOME(v60)"""
             } else {
                 ssb.append("  $numStr ")
             }
-            if (ln < totalLines) ssb.append('
+            if (ln < totalLines) ssb.append('\n
 ')
         }
         tvLineGutter.text = ssb
