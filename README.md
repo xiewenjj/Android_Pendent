@@ -1,4 +1,4 @@
-# ABB OmniCore FlexPendant 安卓移动端示教器 (v2.6.0 — 全指令集与桌面端 v16.2 100% 同步)
+# ABB OmniCore FlexPendant 安卓移动端示教器 (v2.6.1 — 全指令集与桌面端 v16.2 100% 同步)
 
 ## v2.4 核心升级：指令语法、硬件库与 34 条模板与桌面端完全一致
 - **完整 Python 风格递归下降脚本引擎 (`RobotProgramEngine.kt`)**：
@@ -24,3 +24,6 @@
   - **阻塞等待 (`WAITING`)**：执行 `WAIT_MODBUS_COIL / WAIT_MODBUS_HR / WAIT_DI` 时切换为琥珀橙闪烁 `⏳ / ◆` + 浅黄整行高亮，并直接显示等待条件（如 `等 Coil0==1`）。
   - **已暂停 / 单步驻停 (`PAUSED`)**：天蓝色 `⏸` 标记 + 浅蓝整行高亮，运行按钮自动切换为 `▶ 继续`。
   - **报错 / 急停中断 (`ERROR`)**：警示红 `✖` 标记 + 浅红整行高亮，停在异常行方便排错。
+
+## v2.6.1 编译修复
+- 修复 `MainActivity.kt` 中 `ssb.append('\n')` 字符字面量换行未转义导致的 Kotlin 编译失败问题。

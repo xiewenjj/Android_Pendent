@@ -270,7 +270,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.6 已就绪（PP运行指针动态变色闪烁 + 当前行高亮追踪）")
+        appendLog("✅ ABB OmniCore Android v2.6.1 已就绪（PP运行指针动态变色闪烁 + 当前行高亮追踪）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1755,8 +1755,7 @@ HOME(v60)"""
             } else {
                 ssb.append("  $numStr ")
             }
-            if (ln < totalLines) ssb.append('
-')
+            if (ln < totalLines) ssb.append('\n')
         }
         tvLineGutter.text = ssb
 
