@@ -13,6 +13,7 @@ class RobotProgramEngine(
     private val getGlobalSpeedPct: () -> Int,
     private val onPoseUpdated: (DoubleArray, Int) -> Unit,
     private val onLineChanged: (Int) -> Unit,
+    private val onStateChanged: (ProgramRunState, String) -> Unit,
     private val onLog: (String) -> Unit,
     private val onFinished: (String) -> Unit
 ) {
@@ -20,6 +21,7 @@ class RobotProgramEngine(
     @Volatile var isPaused = false
     @Volatile var stepOnce = false
     @Volatile var stopRequested = false
+    @Volatile var trackEditorPp = true
 
     private var startTimeNanos = 0L
     private var rng = Random()
@@ -69,18 +71,25 @@ class RobotProgramEngine(
         codeText: String,
         startLine: Int = 1,
         singleStep: Boolean = false,
-        loop: Boolean = false
+        loop: Boolean = false,
+        updateEditorPp: Boolean = true
     ) {
         if (isRunning()) {
             if (singleStep) {
                 stepOnce = true
                 isPaused = false
+                if (trackEditorPp) onStateChanged(ProgramRunState.RUNNING, "单步执行中")
             }
             return
         }
         stopRequested = false
         isPaused = false
         stepOnce = singleStep
+        trackEditorPp = updateEditorPp
+
+        if (trackEditorPp) {
+            onStateChanged(ProgramRunState.RUNNING, if (loop) "循环运行中" else if (singleStep) "单步执行中" else "运行中")
+        }
 
         job = scope.launch(Dispatchers.Default) {
             startTimeNanos = System.nanoTime()
@@ -93,6 +102,7 @@ class RobotProgramEngine(
             val ast = try {
                 parseProgram(sliceText, startLineOffset = offset)
             } catch (e: Exception) {
+                if (trackEditorPp) onStateChanged(ProgramRunState.ERROR, "语法错误")
                 onLog("❌ 语法解析错误: ${e.message}")
                 onFinished("⚠ 程序语法错误")
                 return@launch
@@ -106,13 +116,30 @@ class RobotProgramEngine(
                     }
                 } while (loop && !stopRequested && isActive)
 
+                if (trackEditorPp) onStateChanged(ProgramRunState.IDLE, "")
                 onFinished(if (stopRequested) "⏹ 程序已手动停止" else "✅ 程序执行完成")
             } catch (_: CancellationException) {
+                if (trackEditorPp) onStateChanged(ProgramRunState.IDLE, "")
                 onFinished("⏹ 程序已中断")
             } catch (e: Exception) {
+                if (trackEditorPp) onStateChanged(ProgramRunState.ERROR, "运行异常")
                 onLog("❌ 运行报错: ${e.message}")
                 onFinished("⚠ 程序异常终止")
             }
+        }
+    }
+
+    fun pause() {
+        if (isRunning()) {
+            isPaused = true
+            if (trackEditorPp) onStateChanged(ProgramRunState.PAUSED, "手动暂停")
+        }
+    }
+
+    fun resume() {
+        if (isRunning() && isPaused) {
+            isPaused = false
+            if (trackEditorPp) onStateChanged(ProgramRunState.RUNNING, "运行中")
         }
     }
 
@@ -120,6 +147,7 @@ class RobotProgramEngine(
         stopRequested = true
         isPaused = false
         job?.cancel()
+        if (trackEditorPp) onStateChanged(ProgramRunState.IDLE, "")
     }
 
     private suspend fun checkControl() {
@@ -685,16 +713,18 @@ class RobotProgramEngine(
     // =========================================================================
     private suspend fun executeBlock(stmts: List<Stmt>, vars: MutableMap<String, Any?>) {
         for (st in stmts) {
-            onLineChanged(st.lineNo)
+            if (trackEditorPp) onLineChanged(st.lineNo)
             checkControl()
             val pauseAfterStmt = stepOnce
             if (stepOnce) {
                 stepOnce = false
                 isPaused = false
+                if (trackEditorPp) onStateChanged(ProgramRunState.RUNNING, "单步执行中")
             }
             executeStmt(st, vars)
             if (pauseAfterStmt && !stopRequested) {
                 isPaused = true
+                if (trackEditorPp) onStateChanged(ProgramRunState.PAUSED, "单步驻停")
             }
         }
     }
@@ -1077,19 +1107,26 @@ class RobotProgramEngine(
                 val want = if (toBool(argAt(1, "state") ?: 1)) 1 else 0
                 val timeoutMs = toIntVal(argAt(2, "timeout_ms", "timeout") ?: 0).toLong().coerceAtLeast(0L)
                 onLog("⏳ WAIT_DI(D$pin == $want) $simTag")
-                if (!board.connected) {
-                    sleepInterruptible(250)
-                    return true
-                }
-                val t0 = System.currentTimeMillis()
-                while (true) {
-                    checkControl()
-                    if (board.digitalRead(pin) == want) return true
-                    if (timeoutMs > 0L && (System.currentTimeMillis() - t0) >= timeoutMs) {
-                        onLog("⚠ WAIT_DI(D$pin) 超时")
-                        return false
+                if (trackEditorPp) onStateChanged(ProgramRunState.WAITING, "等 D$pin==$want")
+                try {
+                    if (!board.connected) {
+                        sleepInterruptible(250)
+                        return true
                     }
-                    sleepInterruptible(30)
+                    val t0 = System.currentTimeMillis()
+                    while (true) {
+                        checkControl()
+                        if (board.digitalRead(pin) == want) return true
+                        if (timeoutMs > 0L && (System.currentTimeMillis() - t0) >= timeoutMs) {
+                            onLog("⚠ WAIT_DI(D$pin) 超时")
+                            return false
+                        }
+                        sleepInterruptible(30)
+                    }
+                } finally {
+                    if (trackEditorPp && !stopRequested && !isPaused) {
+                        onStateChanged(ProgramRunState.RUNNING, "运行中")
+                    }
                 }
             }
 
@@ -1200,30 +1237,37 @@ class RobotProgramEngine(
                 val sid = optSlaveId(3)
                 val timeoutTag = if (timeoutMs > 0L) "超时 ${timeoutMs}ms" else "无限等待"
                 onLog("⏳ WAIT_MODBUS_HR(HR$addr == $targetVal, $timeoutTag) [$plcModeTag]")
-                val t0 = System.currentTimeMillis()
-                var lastErrLog = 0L
-                while (true) {
-                    checkControl()
-                    val (vals, isSim) = plc.readHolding(addr, 1, sid)
-                    if (isSim) {
-                        sleepInterruptible(250)
-                        onLog("✅ [仿真] WAIT_MODBUS_HR(HR$addr == $targetVal) 已触发")
-                        return true
+                if (trackEditorPp) onStateChanged(ProgramRunState.WAITING, "等 HR$addr==$targetVal")
+                try {
+                    val t0 = System.currentTimeMillis()
+                    var lastErrLog = 0L
+                    while (true) {
+                        checkControl()
+                        val (vals, isSim) = plc.readHolding(addr, 1, sid)
+                        if (isSim) {
+                            sleepInterruptible(250)
+                            onLog("✅ [仿真] WAIT_MODBUS_HR(HR$addr == $targetVal) 已触发")
+                            return true
+                        }
+                        if (vals.isNotEmpty() && vals[0] == targetVal) {
+                            onLog("✅ WAIT_MODBUS_HR(HR$addr == $targetVal) 满足条件 (${System.currentTimeMillis() - t0}ms)")
+                            return true
+                        }
+                        val now = System.currentTimeMillis()
+                        if (vals.isEmpty() && now - lastErrLog >= 2000L) {
+                            lastErrLog = now
+                            onLog("⚠ WAIT_MODBUS_HR(HR$addr) 轮询异常: ${plc.lastErrorDetail}")
+                        }
+                        if (timeoutMs > 0L && (now - t0) >= timeoutMs) {
+                            onLog("⚠ WAIT_MODBUS_HR(HR$addr) 超时 (${timeoutMs}ms)")
+                            return false
+                        }
+                        sleepInterruptible(50)
                     }
-                    if (vals.isNotEmpty() && vals[0] == targetVal) {
-                        onLog("✅ WAIT_MODBUS_HR(HR$addr == $targetVal) 满足条件 (${System.currentTimeMillis() - t0}ms)")
-                        return true
+                } finally {
+                    if (trackEditorPp && !stopRequested && !isPaused) {
+                        onStateChanged(ProgramRunState.RUNNING, "运行中")
                     }
-                    val now = System.currentTimeMillis()
-                    if (vals.isEmpty() && now - lastErrLog >= 2000L) {
-                        lastErrLog = now
-                        onLog("⚠ WAIT_MODBUS_HR(HR$addr) 轮询异常: ${plc.lastErrorDetail}")
-                    }
-                    if (timeoutMs > 0L && (now - t0) >= timeoutMs) {
-                        onLog("⚠ WAIT_MODBUS_HR(HR$addr) 超时 (${timeoutMs}ms)")
-                        return false
-                    }
-                    sleepInterruptible(50)
                 }
             }
 
@@ -1235,30 +1279,37 @@ class RobotProgramEngine(
                 val sid = optSlaveId(3)
                 val timeoutTag = if (timeoutMs > 0L) "超时 ${timeoutMs}ms" else "无限等待"
                 onLog("⏳ WAIT_MODBUS_COIL(Coil$addr == $want, $timeoutTag) [$plcModeTag]")
-                val t0 = System.currentTimeMillis()
-                var lastErrLog = 0L
-                while (true) {
-                    checkControl()
-                    val (v, isSim) = plc.readCoil(addr, sid)
-                    if (isSim) {
-                        sleepInterruptible(250)
-                        onLog("✅ [仿真] WAIT_MODBUS_COIL(Coil$addr == $want) 已触发")
-                        return true
+                if (trackEditorPp) onStateChanged(ProgramRunState.WAITING, "等 Coil$addr==$want")
+                try {
+                    val t0 = System.currentTimeMillis()
+                    var lastErrLog = 0L
+                    while (true) {
+                        checkControl()
+                        val (v, isSim) = plc.readCoil(addr, sid)
+                        if (isSim) {
+                            sleepInterruptible(250)
+                            onLog("✅ [仿真] WAIT_MODBUS_COIL(Coil$addr == $want) 已触发")
+                            return true
+                        }
+                        if (v == want) {
+                            onLog("✅ WAIT_MODBUS_COIL(Coil$addr == $want) 满足条件 (${System.currentTimeMillis() - t0}ms)")
+                            return true
+                        }
+                        val now = System.currentTimeMillis()
+                        if (v < 0 && now - lastErrLog >= 2000L) {
+                            lastErrLog = now
+                            onLog("⚠ WAIT_MODBUS_COIL(Coil$addr) 轮询异常: ${plc.lastErrorDetail}")
+                        }
+                        if (timeoutMs > 0L && (now - t0) >= timeoutMs) {
+                            onLog("⚠ WAIT_MODBUS_COIL(Coil$addr) 超时 (${timeoutMs}ms)")
+                            return false
+                        }
+                        sleepInterruptible(50)
                     }
-                    if (v == want) {
-                        onLog("✅ WAIT_MODBUS_COIL(Coil$addr == $want) 满足条件 (${System.currentTimeMillis() - t0}ms)")
-                        return true
+                } finally {
+                    if (trackEditorPp && !stopRequested && !isPaused) {
+                        onStateChanged(ProgramRunState.RUNNING, "运行中")
                     }
-                    val now = System.currentTimeMillis()
-                    if (v < 0 && now - lastErrLog >= 2000L) {
-                        lastErrLog = now
-                        onLog("⚠ WAIT_MODBUS_COIL(Coil$addr) 轮询异常: ${plc.lastErrorDetail}")
-                    }
-                    if (timeoutMs > 0L && (now - t0) >= timeoutMs) {
-                        onLog("⚠ WAIT_MODBUS_COIL(Coil$addr) 超时 (${timeoutMs}ms)")
-                        return false
-                    }
-                    sleepInterruptible(50)
                 }
             }
 

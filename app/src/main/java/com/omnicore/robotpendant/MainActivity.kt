@@ -11,7 +11,12 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextWatcher
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -47,6 +52,9 @@ class MainActivity : AppCompatActivity() {
     private var cmdSpeedPct = 60
     private var stepSize = 3.0
     private var currentPpLine = 1
+    private var programRunState = ProgramRunState.IDLE
+    private var programStateNote = ""
+    private var ppPulseBright = true
 
     private var connModeIdx = 0 // 0 = UDP 8888, 1 = Modbus TCP 502
     private var boardIp = "192.168.1.177"
@@ -75,9 +83,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var lblSpeedVal: TextView
 
     // Page 1: Split Code Editor + Vertical Action Rail
-    private lateinit var edProgram: EditText
+    private lateinit var codeScroll: ScrollView
+    private lateinit var edProgram: PpHighlightEditText
     private lateinit var tvLineGutter: TextView
     private lateinit var lblPpBadge: TextView
+    private lateinit var btnProgPlay: TextView
+    private lateinit var btnProgPause: TextView
 
     // Page 2 & 3: PLC & Logs
     private lateinit var spPlcMode: Spinner
@@ -111,6 +122,16 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             mainHandler.postDelayed(this, 45L)
+        }
+    }
+
+    private val ppPulseRunnable = object : Runnable {
+        override fun run() {
+            if (programRunState == ProgramRunState.RUNNING || programRunState == ProgramRunState.WAITING) {
+                ppPulseBright = !ppPulseBright
+                refreshCodeGutter(autoScroll = false)
+                mainHandler.postDelayed(this, 420L)
+            }
         }
     }
 
@@ -217,8 +238,12 @@ HOME(v60)"""
             onLineChanged = { lineNo ->
                 mainHandler.post {
                     currentPpLine = lineNo
-                    lblPpBadge.text = "PP 指针: 第 $lineNo 行"
-                    refreshCodeGutter()
+                    refreshCodeGutter(autoScroll = true)
+                }
+            },
+            onStateChanged = { newState, note ->
+                mainHandler.post {
+                    setProgramRunState(newState, note)
                 }
             },
             onLog = { msg -> mainHandler.post { appendLog(msg) } },
@@ -245,7 +270,7 @@ HOME(v60)"""
         refreshCodeGutter()
         updateAllDisplays()
         mainHandler.post(potPollRunnable)
-        appendLog("✅ ABB OmniCore Android v2.5 已就绪（J3小臂防撞大臂保护 + 全轴软限位可调）")
+        appendLog("✅ ABB OmniCore Android v2.6 已就绪（PP运行指针动态变色闪烁 + 当前行高亮追踪）")
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -760,7 +785,7 @@ HOME(v60)"""
             setPadding(dp(2), dp(2), dp(2), dp(2))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.70f)
         }
-        val codeScroll = ScrollView(this).apply {
+        codeScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.MATCH_PARENT)
             isFillViewport = true
         }
@@ -770,23 +795,31 @@ HOME(v60)"""
         tvLineGutter = TextView(this).apply {
             typeface = Typeface.MONOSPACE
             textSize = 12.5f
+            includeFontPadding = false
+            setLineSpacing(dp(2).toFloat(), 1.16f)
             gravity = Gravity.END
             setTextColor(Color.parseColor("#64748B"))
             setBackgroundColor(Color.parseColor("#F1F5F9"))
-            setPadding(dp(6), dp(8), dp(6), dp(8))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+            minWidth = dp(48)
         }
-        edProgram = EditText(this).apply {
+        edProgram = PpHighlightEditText(this).apply {
             setText(getPrefs().getString("saved_program", defaultDemoProgram))
             typeface = Typeface.MONOSPACE
             textSize = 12.5f
+            includeFontPadding = false
+            setLineSpacing(dp(2).toFloat(), 1.16f)
+            setHorizontallyScrolling(true)
             gravity = Gravity.TOP or Gravity.START
             background = null
             setTextColor(Color.parseColor("#0F172A"))
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { refreshCodeGutter() }
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    refreshCodeGutter(autoScroll = false)
+                }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
@@ -821,20 +854,24 @@ HOME(v60)"""
 
         // Play & Pause Row
         val runRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        runRow.addView(makeActionPill("▶ 运行", "#059669", "#FFFFFF") {
+        btnProgPlay = makeActionPill("▶ 运行", "#059669", "#FFFFFF") {
             syncPlcConfigFromUi(saveToPrefs = true)
             if (runner.isRunning() && runner.isPaused) {
-                runner.isPaused = false
+                runner.resume()
                 appendLog("▶ 继续运行程序")
             } else {
                 runner.start(lifecycleScope, edProgram.text.toString(), startLine = currentPpLine, singleStep = false)
             }
-        }, LinearLayout.LayoutParams(0, dp(38), 1.3f))
+        }
+        btnProgPause = makeActionPill("⏸ 暂停", "#E2E8F0", "#0F172A") {
+            if (runner.isRunning()) {
+                runner.pause()
+                appendLog("⏸ 程序已暂停")
+            }
+        }
+        runRow.addView(btnProgPlay, LinearLayout.LayoutParams(0, dp(38), 1.3f))
         runRow.addView(hSpace(5))
-        runRow.addView(makeActionPill("⏸ 暂停", "#E2E8F0", "#0F172A") {
-            runner.isPaused = true
-            appendLog("⏸ 程序已暂停")
-        }, LinearLayout.LayoutParams(0, dp(38), 1f))
+        runRow.addView(btnProgPause, LinearLayout.LayoutParams(0, dp(38), 1f))
         codeSide.addView(runRow)
         codeSide.addView(vSpace(5))
 
@@ -861,8 +898,11 @@ HOME(v60)"""
         ppRow.addView(makeActionPill("PP→Main", "#F1F5F9", "#334155") {
             if (!runner.isRunning()) {
                 currentPpLine = 1
-                lblPpBadge.text = "PP 指针: 第 1 行"
-                refreshCodeGutter()
+                if (programRunState == ProgramRunState.ERROR) {
+                    programRunState = ProgramRunState.IDLE
+                    programStateNote = ""
+                }
+                refreshCodeGutter(autoScroll = true)
             }
         }, LinearLayout.LayoutParams(0, dp(30), 1f))
         ppRow.addView(hSpace(4))
@@ -872,8 +912,11 @@ HOME(v60)"""
                 val txt = edProgram.text.toString()
                 val lineIdx = txt.substring(0, sel.coerceAtMost(txt.length)).count { it == '\n' } + 1
                 currentPpLine = lineIdx
-                lblPpBadge.text = "PP 指针: 第 $lineIdx 行"
-                refreshCodeGutter()
+                if (programRunState == ProgramRunState.ERROR) {
+                    programRunState = ProgramRunState.IDLE
+                    programStateNote = ""
+                }
+                refreshCodeGutter(autoScroll = true)
             }
         }, LinearLayout.LayoutParams(0, dp(30), 1f))
         codeSide.addView(ppRow)
@@ -949,8 +992,11 @@ HOME(v60)"""
         codeSide.addView(makeActionPill("恢复示例程序", "#F8FAFC", "#64748B") {
             edProgram.setText(defaultDemoProgram)
             currentPpLine = 1
-            lblPpBadge.text = "PP 指针: 第 1 行"
-            refreshCodeGutter()
+            if (programRunState == ProgramRunState.ERROR) {
+                programRunState = ProgramRunState.IDLE
+                programStateNote = ""
+            }
+            refreshCodeGutter(autoScroll = true)
         }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(30)))
 
         page1.addView(codeSideScroll)
@@ -1374,6 +1420,22 @@ HOME(v60)"""
                 lblStatusPill.background = pillDrawable("#7F1D1D", null, 8)
                 lblStatusPill.setTextColor(Color.parseColor("#FCA5A5"))
             }
+            programRunState == ProgramRunState.WAITING -> {
+                val hint = programStateNote.ifBlank { "等待信号" }
+                lblStatusPill.text = "⏳ $hint (L$currentPpLine)"
+                lblStatusPill.background = pillDrawable("#B45309", "#FDE68A", 8)
+                lblStatusPill.setTextColor(Color.WHITE)
+            }
+            programRunState == ProgramRunState.RUNNING -> {
+                lblStatusPill.text = "▶ 程序运行中 (L$currentPpLine)"
+                lblStatusPill.background = pillDrawable("#059669", "#6EE7B7", 8)
+                lblStatusPill.setTextColor(Color.WHITE)
+            }
+            programRunState == ProgramRunState.PAUSED -> {
+                lblStatusPill.text = "⏸ 程序已暂停 (L$currentPpLine)"
+                lblStatusPill.background = pillDrawable("#1D4ED8", "#93C5FD", 8)
+                lblStatusPill.setTextColor(Color.WHITE)
+            }
             potMode -> {
                 lblStatusPill.text = "🎛 电位器接管"
                 lblStatusPill.background = pillDrawable("#78350F", null, 8)
@@ -1591,13 +1653,14 @@ HOME(v60)"""
             potMode = false
             refreshConnectionStatusUi()
         }
-        runner.start(lifecycleScope, "HOME($globalSpeedPct)", startLine = 1, singleStep = false)
+        runner.start(lifecycleScope, "HOME($globalSpeedPct)", startLine = 1, singleStep = false, updateEditorPp = false)
     }
 
     private fun triggerEmergencyStop() {
         runner.stop()
         estopActive = true
         potMode = false
+        setProgramRunState(ProgramRunState.ERROR, "急停中断")
         refreshConnectionStatusUi()
         appendLog("🛑 触发急停 (E-STOP)，已切断运动输出！")
         if (board.connected) {
@@ -1644,14 +1707,135 @@ HOME(v60)"""
         glView.updateScene(frames, activeFrame, tUser, extractWaypointsXyz(), gripperPct.toDouble(), flange)
     }
 
-    private fun refreshCodeGutter() {
-        val totalLines = maxOf(1, edProgram.text.toString().lines().size)
-        val sb = StringBuilder()
-        for (ln in 1..totalLines) {
-            if (ln == currentPpLine) sb.append("▶$ln") else sb.append(" $ln")
-            if (ln < totalLines) sb.append('\n')
+    private fun setProgramRunState(state: ProgramRunState, note: String = "") {
+        programRunState = state
+        programStateNote = note
+        mainHandler.removeCallbacks(ppPulseRunnable)
+        ppPulseBright = true
+
+        val lockEdit = (state == ProgramRunState.RUNNING || state == ProgramRunState.WAITING)
+        if (::edProgram.isInitialized) {
+            edProgram.isFocusable = !lockEdit
+            edProgram.isFocusableInTouchMode = !lockEdit
+            edProgram.isCursorVisible = !lockEdit
         }
-        tvLineGutter.text = sb.toString()
+
+        if (state == ProgramRunState.RUNNING || state == ProgramRunState.WAITING) {
+            mainHandler.postDelayed(ppPulseRunnable, 420L)
+        }
+        refreshCodeGutter(autoScroll = (state == ProgramRunState.RUNNING || state == ProgramRunState.WAITING))
+        refreshConnectionStatusUi()
+    }
+
+    private fun refreshCodeGutter(autoScroll: Boolean = false) {
+        if (!::edProgram.isInitialized || !::tvLineGutter.isInitialized) return
+        val totalLines = maxOf(1, edProgram.text.toString().lines().size)
+        val clampedPp = currentPpLine.coerceIn(1, totalLines)
+
+        // 1. 左侧行号与动态状态指针（颜色 + 图标 + 运行呼吸闪烁）
+        val (ptrIcon, ptrBgHex, ptrFgHex) = when (programRunState) {
+            ProgramRunState.IDLE -> Triple("▷", "#E2E8F0", "#475569")
+            ProgramRunState.RUNNING -> if (ppPulseBright) Triple("▶", "#10B981", "#FFFFFF") else Triple("▸", "#059669", "#D1FAE5")
+            ProgramRunState.WAITING -> if (ppPulseBright) Triple("⏳", "#F59E0B", "#FFFFFF") else Triple("◆", "#D97706", "#FEF3C7")
+            ProgramRunState.PAUSED -> Triple("⏸", "#2563EB", "#FFFFFF")
+            ProgramRunState.ERROR -> Triple("✖", "#DC2626", "#FFFFFF")
+        }
+
+        val ssb = SpannableStringBuilder()
+        val widthDigits = totalLines.toString().length.coerceAtLeast(2)
+        for (ln in 1..totalLines) {
+            val start = ssb.length
+            val numStr = ln.toString().padStart(widthDigits, ' ')
+            if (ln == clampedPp) {
+                ssb.append(" $ptrIcon$numStr ")
+                val end = ssb.length
+                ssb.setSpan(BackgroundColorSpan(Color.parseColor(ptrBgHex)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(ForegroundColorSpan(Color.parseColor(ptrFgHex)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                ssb.setSpan(StyleSpan(Typeface.BOLD), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            } else {
+                ssb.append("  $numStr ")
+            }
+            if (ln < totalLines) ssb.append('
+')
+        }
+        tvLineGutter.text = ssb
+
+        // 2. 代码区当前执行行整行背景色 + 左侧彩色状态竖条 + 自动滚屏追踪
+        edProgram.setPpVisual(clampedPp, programRunState, ppPulseBright)
+        if (autoScroll && ::codeScroll.isInitialized) {
+            edProgram.post { edProgram.scrollToCurrentPp(codeScroll) }
+        }
+
+        // 3. 右侧 PP 状态牌随运行状态切换颜色与文字
+        if (::lblPpBadge.isInitialized) {
+            when (programRunState) {
+                ProgramRunState.IDLE -> {
+                    lblPpBadge.text = "▷ 待机 | PP: 第 ${clampedPp} 行"
+                    lblPpBadge.setTextColor(Color.parseColor("#475569"))
+                    lblPpBadge.background = pillDrawable("#F1F5F9", "#CBD5E1", 8)
+                }
+                ProgramRunState.RUNNING -> {
+                    val dot = if (ppPulseBright) "▶" else "●"
+                    val tag = programStateNote.ifBlank { "运行中" }
+                    lblPpBadge.text = "$dot $tag | 第 ${clampedPp} 行"
+                    lblPpBadge.setTextColor(Color.WHITE)
+                    lblPpBadge.background = pillDrawable(if (ppPulseBright) "#059669" else "#10B981", "#6EE7B7", 8)
+                }
+                ProgramRunState.WAITING -> {
+                    val tag = programStateNote.ifBlank { "等待信号" }
+                    lblPpBadge.text = "⏳ $tag | 第 ${clampedPp} 行"
+                    lblPpBadge.setTextColor(Color.WHITE)
+                    lblPpBadge.background = pillDrawable(if (ppPulseBright) "#D97706" else "#F59E0B", "#FDE68A", 8)
+                }
+                ProgramRunState.PAUSED -> {
+                    val tag = programStateNote.ifBlank { "已暂停" }
+                    lblPpBadge.text = "⏸ $tag | 第 ${clampedPp} 行"
+                    lblPpBadge.setTextColor(Color.WHITE)
+                    lblPpBadge.background = pillDrawable("#2563EB", "#93C5FD", 8)
+                }
+                ProgramRunState.ERROR -> {
+                    val tag = programStateNote.ifBlank { "异常中断" }
+                    lblPpBadge.text = "✖ $tag | 第 ${clampedPp} 行"
+                    lblPpBadge.setTextColor(Color.WHITE)
+                    lblPpBadge.background = pillDrawable("#DC2626", "#FCA5A5", 8)
+                }
+            }
+        }
+
+        // 4. 运行/暂停按钮状态联动反馈
+        if (::btnProgPlay.isInitialized && ::btnProgPause.isInitialized) {
+            when (programRunState) {
+                ProgramRunState.RUNNING, ProgramRunState.WAITING -> {
+                    btnProgPlay.text = "● 运行中"
+                    btnProgPlay.background = pillDrawable("#047857", "#6EE7B7", 8)
+                    btnProgPlay.setTextColor(Color.parseColor("#D1FAE5"))
+                    btnProgPause.text = "⏸ 暂停"
+                    btnProgPause.background = pillDrawable("#F59E0B", null, 8)
+                    btnProgPause.setTextColor(Color.WHITE)
+                }
+                ProgramRunState.PAUSED -> {
+                    btnProgPlay.text = "▶ 继续"
+                    btnProgPlay.background = pillDrawable("#059669", "#6EE7B7", 8)
+                    btnProgPlay.setTextColor(Color.WHITE)
+                    btnProgPause.text = "⏸ 暂停中"
+                    btnProgPause.background = pillDrawable("#2563EB", null, 8)
+                    btnProgPause.setTextColor(Color.WHITE)
+                }
+                else -> {
+                    btnProgPlay.text = "▶ 运行"
+                    btnProgPlay.background = pillDrawable("#059669", null, 8)
+                    btnProgPlay.setTextColor(Color.WHITE)
+                    btnProgPause.text = "⏸ 暂停"
+                    btnProgPause.background = pillDrawable("#E2E8F0", null, 8)
+                    btnProgPause.setTextColor(Color.parseColor("#0F172A"))
+                }
+            }
+        }
+
+        // 5. 顶栏在运行/等待/暂停时同步实时更新行号
+        if (programRunState == ProgramRunState.RUNNING || programRunState == ProgramRunState.WAITING || programRunState == ProgramRunState.PAUSED) {
+            refreshConnectionStatusUi()
+        }
     }
 
     private fun insertProgramLineAtCursor(stmt: String) {
